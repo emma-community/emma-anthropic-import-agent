@@ -1,9 +1,11 @@
 """Command line: serve (default), run, refetch --from YYYY-MM-DD, set-key."""
 
 import argparse
+import contextlib
 import logging
 import os
 import sys
+import tempfile
 import time
 from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, date, datetime, timedelta
@@ -33,11 +35,24 @@ def build_storage(config: AgentConfig) -> Storage:
 
 
 def write_key_file(path: str, key: str) -> None:
-    """Store the key in `path` with mode 0600, whatever mode an existing file had."""
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    os.fchmod(fd, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as handle:
-        handle.write(key)
+    """Store the key in `path` with mode 0600, replacing the file in one step.
+
+    The key goes to a new 0600 file in the same directory, which then replaces `path`; a failed or interrupted write
+    leaves the old key file as it was.
+    """
+    directory = os.path.dirname(os.path.abspath(path))
+    fd, temporary = tempfile.mkstemp(prefix=".admin-key-", dir=directory)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(key)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, path)
+    except BaseException:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(temporary)
+        raise
 
 
 def _parser() -> argparse.ArgumentParser:

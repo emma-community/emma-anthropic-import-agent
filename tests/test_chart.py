@@ -26,22 +26,43 @@ REQUIRED = {
 
 
 def helm(
-    command: str, overrides: dict[str, str] | None = None, drop: tuple[str, ...] = (), release: str = "release"
+    command: str,
+    overrides: dict[str, str] | None = None,
+    drop: tuple[str, ...] = (),
+    release: str = "release",
+    typed: dict[str, str] | None = None,
 ) -> ToolResult:
+    """`typed` values are passed with --set, so `true` or `5` arrive as a boolean or a number, not a string."""
     values = {key: value for key, value in {**REQUIRED, **(overrides or {})}.items() if key not in drop}
     arguments = [command, release, "/chart"] if command == "template" else [command, "/chart"]
     for key, value in values.items():
         arguments += ["--set-string", f"{key}={value}"]
+    for key, value in (typed or {}).items():
+        arguments += ["--set", f"{key}={value}"]
     files: dict[str, Path | bytes] = {"/chart": CHART}
     return run_tool(HELM_IMAGE, arguments, files=files)
 
 
+class _NoDuplicateKeys(yaml.SafeLoader):
+    """A YAML loader that fails on a repeated mapping key, which PyYAML would otherwise overwrite silently."""
+
+    def construct_mapping(self, node: yaml.MappingNode, deep: bool = False) -> dict[Any, Any]:
+        keys = [self.construct_object(key, deep=deep) for key, _ in node.value]
+        duplicates = {key for key in keys if keys.count(key) > 1}
+        if duplicates:
+            raise AssertionError(f"duplicate YAML keys {sorted(map(str, duplicates))}")
+        return super().construct_mapping(node, deep=deep)
+
+
 def render(
-    overrides: dict[str, str] | None = None, drop: tuple[str, ...] = (), release: str = "release"
+    overrides: dict[str, str] | None = None,
+    drop: tuple[str, ...] = (),
+    release: str = "release",
+    typed: dict[str, str] | None = None,
 ) -> list[dict[str, Any]]:
-    result = helm("template", overrides, drop, release)
+    result = helm("template", overrides, drop, release, typed)
     assert result.exit_code == 0, result.stderr
-    return [document for document in yaml.safe_load_all(result.stdout) if document]
+    return [document for document in yaml.load_all(result.stdout, Loader=_NoDuplicateKeys) if document]  # noqa: S506
 
 
 def _kind(documents: list[dict[str, Any]], kind: str) -> list[dict[str, Any]]:
@@ -107,7 +128,10 @@ def test_req_2162_10_render_defaults(docker_daemon: None) -> None:
     pod = cron["spec"]["jobTemplate"]["spec"]["template"]["spec"]
     assert pod["securityContext"]["runAsNonRoot"] is True
     assert pod["securityContext"]["runAsUser"] == 10001
-    assert "volumes" not in pod
+    assert pod["volumes"] == [{"name": "tmp", "emptyDir": {"sizeLimit": "1Gi"}}]
+    for template in _pod_templates(documents).values():
+        assert template["spec"]["volumes"] == [{"name": "tmp", "emptyDir": {"sizeLimit": "1Gi"}}]
+        assert template["spec"]["containers"][0]["volumeMounts"] == [{"name": "tmp", "mountPath": "/tmp"}]
 
 
 @pytest.mark.integration
@@ -265,15 +289,14 @@ def test_req_2162_10_first_run_is_an_ordinary_job(docker_daemon: None) -> None:
     [job] = _kind(documents, "Job")
     assert re.fullmatch(r"release-first-run-[0-9a-f]{8}", job["metadata"]["name"])
     assert job["spec"]["backoffLimit"] == 2
-    assert job["spec"]["ttlSecondsAfterFinished"] == 3600
-    [changed] = _kind(render({"firstRun.ttlSecondsAfterFinished": "600"}), "Job")
-    assert changed["spec"]["ttlSecondsAfterFinished"] == 600
     for document in documents:
         annotations = document["metadata"].get("annotations") or {}
         assert not [name for name in annotations if name.startswith("helm.sh/hook")], document["metadata"]["name"]
     cron = _kind(documents, "CronJob")[0]
     assert cron["spec"]["jobTemplate"]["spec"]["backoffLimit"] == 0
     assert "ttlSecondsAfterFinished" not in cron["spec"]["jobTemplate"]["spec"]
+    for any_job in _kind(render({"refetch.enabled": "true", "refetch.from": "2026-01-01"}), "Job"):
+        assert "ttlSecondsAfterFinished" not in any_job["spec"]
     assert job["spec"]["template"]["spec"]["containers"][0]["args"] == ["run"]
 
 
@@ -334,3 +357,43 @@ def test_req_2162_10_first_run_name_fits_with_a_long_release_name(docker_daemon:
     name = _first_run_name(release=release)
     assert len(name) <= 63
     assert re.fullmatch(r"r{44}-first-run-[0-9a-f]{8}", name)
+
+
+@pytest.mark.integration
+def test_req_2162_10_pod_labels_merge_with_chart_labels(docker_daemon: None) -> None:
+    documents = render(
+        {"podLabels.app\\.kubernetes\\.io/name": "other", "podLabels.team": "finops"},
+        typed={"podLabels.azure\\.workload\\.identity/use": "true", "podAnnotations.example\\.com/replicas": "5"},
+    )
+    for name, template in _pod_templates(documents).items():
+        labels = template["metadata"]["labels"]
+        assert labels["app.kubernetes.io/name"] == "emma-anthropic-import-agent", name
+        assert labels["team"] == "finops", name
+        assert labels["azure.workload.identity/use"] == "true", name
+        assert template["metadata"]["annotations"] == {"example.com/replicas": "5"}, name
+    rendered = helm("template", typed={"podLabels.azure\\.workload\\.identity/use": "true"}, release="release").stdout
+    assert 'azure.workload.identity/use": "true"' in rendered
+    assert 'azure.workload.identity/use": true' not in rendered
+
+
+@pytest.mark.integration
+def test_req_2162_10_duplicate_label_renders_once(docker_daemon: None) -> None:
+    result = helm("template", {"podLabels.app\\.kubernetes\\.io/instance": "other"})
+    assert result.exit_code == 0, result.stderr
+    first_run = result.stdout.split("# Source: emma-anthropic-import-agent/templates/job-install.yaml")[1]
+    template = first_run.split("  template:")[1].split("    spec:")[0]
+    assert template.count("app.kubernetes.io/instance") == 1
+    assert '"app.kubernetes.io/instance": "release"' in template
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("release", ["yes", "1e3", "0x1f", "null"])
+def test_req_2162_10_release_name_stays_a_string(docker_daemon: None, release: str) -> None:
+    documents = render(release=release)
+    for document in documents:
+        assert document["metadata"]["labels"]["app.kubernetes.io/instance"] == release
+    for name, template in _pod_templates(documents).items():
+        labels = template["metadata"]["labels"]
+        assert labels["app.kubernetes.io/instance"] == release, name
+        assert labels["app.kubernetes.io/managed-by"] == "Helm", name
+        assert labels["helm.sh/chart"] == "emma-anthropic-import-agent-1.0.0", name

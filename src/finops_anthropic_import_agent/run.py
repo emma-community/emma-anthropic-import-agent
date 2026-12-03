@@ -3,12 +3,13 @@
 import gzip
 import json
 import logging
+import tempfile
 import zlib
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
 
-from finops_anthropic_import_agent.anthropic import BASE_URL, ENDPOINTS, ME, AnthropicClient, Fetched
+from finops_anthropic_import_agent.anthropic import BASE_URL, ENDPOINTS, ME, AnthropicClient, Fetched, request_params
 from finops_anthropic_import_agent.config import AgentConfig
 from finops_anthropic_import_agent.errors import (
     ANTHROPIC_REQUEST_FAILED,
@@ -19,18 +20,22 @@ from finops_anthropic_import_agent.errors import (
 from finops_anthropic_import_agent.masking import SecretValue, install_log_masking, mask
 from finops_anthropic_import_agent.planner import Period, parse_file_name, plan_refetch, plan_run
 from finops_anthropic_import_agent.secrets import read_key
-from finops_anthropic_import_agent.storage import STATUS_PATH, Storage, StoredObject
+from finops_anthropic_import_agent.storage import STATUS_PATH, Storage, StoredObject, partition_of
 from finops_anthropic_import_agent.writers import (
     KEY_NOT_CHECKED,
     KEY_OK,
     KEY_REJECTED,
-    build_envelope,
+    EnvelopeWriter,
     build_status,
     console_path,
     to_bytes,
 )
 
 logger = logging.getLogger(__name__)
+
+# A console file is built in memory up to this size, then in a temporary file (TMPDIR or /tmp), and uploaded with one
+# PutObject.
+SPOOL_BYTES = 16 * 1024 * 1024
 
 Clock = Callable[[], datetime]
 ClientFactory = Callable[[SecretValue], AnthropicClient]
@@ -50,6 +55,11 @@ def default_client_factory(config: AgentConfig) -> ClientFactory:
 
 def default_key_reader(config: AgentConfig) -> SecretValue | None:
     return read_key(config.key_source, env=config.env, proxy_for=config.proxy_for, ca_bundle=config.ca_bundle)
+
+
+def _unexpected(exc: Exception) -> RunError:
+    """An exception the agent does not expect, recorded as a transient failure with a masked message."""
+    return RunError(ANTHROPIC_UNAVAILABLE, f"run failed: {type(exc).__name__}: {mask(str(exc))[:200]}")
 
 
 def _agent_files(files: list[StoredObject]) -> list[StoredObject]:
@@ -105,14 +115,23 @@ class _Run:
         return fetched, organization_id
 
     def write_period(self, client: AnthropicClient, period: Period, fetched_at: datetime) -> None:
+        """Fetch the period page by page into the file body, and upload it only when every request is complete."""
         me, organization_id = self.read_organization(client, period.start, period.end)
-        requests: dict[str, Fetched] = {ME: me}
-        for endpoint in ENDPOINTS:
-            if endpoint != ME:
-                requests[endpoint] = client.fetch(endpoint, period.start, period.end)
-        envelope = build_envelope(period, organization_id, fetched_at, requests)
         path = console_path(period, fetched_at)
-        self.storage.put(path, to_bytes(envelope))
+        with tempfile.SpooledTemporaryFile(max_size=SPOOL_BYTES) as body:
+            envelope = EnvelopeWriter(body, period, organization_id, fetched_at)
+            for endpoint in ENDPOINTS:
+                if endpoint == ME:
+                    envelope.start_request(ME, me.params)
+                    for page in me.pages:
+                        envelope.page(page)
+                else:
+                    envelope.start_request(endpoint, request_params(endpoint, period.start, period.end))
+                    client.fetch(endpoint, period.start, period.end, on_page=envelope.page)
+                envelope.end_request()
+            envelope.finish()
+            body.seek(0)
+            self.storage.put(path, body)
         self.result.written.append(path)
 
     def fetch_periods(self, periods: list[Period], key: SecretValue, started: datetime) -> None:
@@ -132,6 +151,14 @@ class _Run:
         finally:
             client.close()
 
+    def refreshed_listing(self, files: list[StoredObject]) -> list[StoredObject]:
+        """The listing from before the run with the partitions this run wrote to listed again."""
+        written = sorted({partition_of(path) for path in self.result.written})
+        kept = [item for item in files if not any(item.path.startswith(partition) for partition in written)]
+        for partition in written:
+            kept += self.storage.list_console(partition)
+        return kept
+
     def carried_organization(self, files: list[StoredObject]) -> None:
         try:
             self.organization_id, self.organization_name = _organization(self.storage, _newest(files))
@@ -143,9 +170,12 @@ class _Run:
     def write_status(self, started: datetime, files: list[StoredObject]) -> None:
         if self.result.written:
             try:
-                files = self.storage.list_console()
+                files = self.refreshed_listing(files)
             except BucketError as exc:
                 self.fail(exc)
+            except Exception as exc:  # the status is still written, from the listing taken before the run
+                logger.exception("listing console/ after the run failed: unexpected %s", type(exc).__name__)
+                self.fail(_unexpected(exc))
         newest = _newest(files)
         error = self.result.error
         status = build_status(
@@ -195,7 +225,7 @@ def run_once(
         run.fail(exc)
     except Exception as exc:  # an unexpected failure is still reported in status/agent.json
         logger.exception("run failed: unexpected %s", type(exc).__name__)
-        run.fail(RunError(ANTHROPIC_UNAVAILABLE, f"run failed: {type(exc).__name__}: {mask(str(exc))[:200]}"))
+        run.fail(_unexpected(exc))
     if run.organization_id is None and files:
         run.carried_organization(files)
     run.write_status(started, files)

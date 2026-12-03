@@ -17,14 +17,6 @@ COSIGN_SHA256_ARM64="bffabe4cf183122b7de3111257a863c99e7dc6cf1093bfd7bf961de1795
 : "${AGENT_IMAGE_DIGEST:?set AGENT_IMAGE_DIGEST to the digest of the release, sha256:<64 hex>}"
 : "${BUCKET_NAME:?set BUCKET_NAME}"
 : "${AGENT_BACKFILL_START_DATE:?set AGENT_BACKFILL_START_DATE, YYYY-MM-DD}"
-case "$AGENT_IMAGE_DIGEST" in
-sha256:????????????????????????????????????????????????????????????????) ;;
-*)
-  echo "AGENT_IMAGE_DIGEST must look like sha256:<64 hex characters>" >&2
-  exit 1
-  ;;
-esac
-
 NAME_PREFIX="${NAME_PREFIX:-emma-anthropic-agent}"
 BUCKET_ENDPOINT_URL="${BUCKET_ENDPOINT_URL:-https://s3.${AWS_REGION}.amazonaws.com}"
 SKIP_BUCKET_SETUP="${SKIP_BUCKET_SETUP:-false}"
@@ -32,13 +24,58 @@ INSTANCE_TYPE="${INSTANCE_TYPE:-t3.micro}"
 ENABLE_SSM="${ENABLE_SSM:-false}"
 SUBNET_ID="${SUBNET_ID:-}"
 VPC_ID="${VPC_ID:-}"
-case "$ENABLE_SSM" in
-true | false) ;;
-*)
-  echo "ENABLE_SSM must be true or false, not ${ENABLE_SSM}" >&2
-  exit 1
-  ;;
-esac
+
+# Structured settings are checked before anything is created; free text (prefix, endpoint URL) is only escaped.
+check() {
+  local name="$1" value="$2" pattern="$3" description="$4"
+  if [[ ! $value =~ $pattern ]]; then
+    echo "${name} must be ${description}, not '${value}'" >&2
+    exit 1
+  fi
+}
+check AGENT_VERSION "$AGENT_VERSION" '^[0-9]+\.[0-9]+\.[0-9]+$' "a version X.Y.Z"
+check AGENT_IMAGE_DIGEST "$AGENT_IMAGE_DIGEST" '^sha256:[0-9a-f]{64}$' "sha256:<64 hex characters>"
+check AWS_REGION "$AWS_REGION" '^[a-z]{2}(-[a-z]+)+-[0-9]+$' "an AWS region such as eu-central-1"
+check AGENT_BACKFILL_START_DATE "$AGENT_BACKFILL_START_DATE" '^[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])$' "a date YYYY-MM-DD"
+check SKIP_BUCKET_SETUP "$SKIP_BUCKET_SETUP" '^(true|false)$' "true or false"
+if [[ $SKIP_BUCKET_SETUP == "true" ]]; then
+  # An existing bucket in any S3-compatible storage, which may name buckets differently from AWS.
+  check BUCKET_NAME "$BUCKET_NAME" '^[^[:space:]]+$' "a bucket name without spaces or line breaks"
+else
+  check BUCKET_NAME "$BUCKET_NAME" '^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$' "an S3 bucket name (3-63 characters: a-z, 0-9, '.', '-')"
+  if [[ $BUCKET_NAME == *..* || $BUCKET_NAME =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+    echo "BUCKET_NAME must not contain '..' or look like an IP address, not '${BUCKET_NAME}'" >&2
+    exit 1
+  fi
+  case "$BUCKET_NAME" in
+  xn--* | sthree-* | amzn-s3-demo-* | *-s3alias | *--ol-s3 | *.mrap | *--x-s3)
+    echo "BUCKET_NAME uses a prefix or suffix that S3 reserves, '${BUCKET_NAME}'" >&2
+    exit 1
+    ;;
+  esac
+fi
+check INSTANCE_TYPE "$INSTANCE_TYPE" '^[a-z][a-z0-9-]*\.[a-z0-9]+$' "an EC2 instance type such as t3.micro"
+check NAME_PREFIX "$NAME_PREFIX" '^[A-Za-z0-9+=.@_-]{1,54}$' "1-54 characters of A-Z, a-z, 0-9 and + = . @ _ -"
+check BUCKET_ENDPOINT_URL "$BUCKET_ENDPOINT_URL" '^https://.' "an https:// URL"
+# Free text that goes into the agent's env file, which Docker reads as one line per variable.
+for name in AGENT_BUCKET_PREFIX BUCKET_ENDPOINT_URL; do
+  value="${!name:-}"
+  if [[ $value == *$'\n'* || $value == *$'\r'* ]]; then
+    echo "${name} must be one line: it may not contain a line break (Docker --env-file holds one line per variable)" >&2
+    exit 1
+  fi
+done
+check ENABLE_SSM "$ENABLE_SSM" '^(true|false)$' "true or false"
+if [[ -n $VPC_ID ]]; then
+  check VPC_ID "$VPC_ID" '^vpc-[0-9a-f]+$' "a VPC id such as vpc-0123456789abcdef0"
+  if [[ -z $SUBNET_ID ]]; then
+    echo "VPC_ID needs SUBNET_ID: set SUBNET_ID to a subnet of ${VPC_ID} for the VM" >&2
+    exit 1
+  fi
+fi
+if [[ -n $SUBNET_ID ]]; then
+  check SUBNET_ID "$SUBNET_ID" '^subnet-[0-9a-f]+$' "a subnet id such as subnet-0123456789abcdef0"
+fi
 
 # The prefix without leading or trailing slashes; object paths get "<prefix>/" in front only when it is not empty.
 prefix="${AGENT_BUCKET_PREFIX:-}"
@@ -48,6 +85,42 @@ object_prefix="${prefix:+${prefix}/}"
 
 export AWS_DEFAULT_REGION="$AWS_REGION"
 export AWS_PAGER=""
+
+# A JSON string literal for any text.
+json_string() {
+  local value="$1" out="" char code i
+  for ((i = 0; i < ${#value}; i++)); do
+    char="${value:i:1}"
+    case "$char" in
+    '"') out+='\"' ;;
+    \\) out+="\\\\" ;;
+    *)
+      printf -v code '%d' "'${char}"
+      if ((code >= 0 && code < 32)); then
+        printf -v char '\\u%04x' "$code"
+      fi
+      out+="$char"
+      ;;
+    esac
+  done
+  printf '"%s"' "$out"
+}
+
+# Text for an IAM Resource or StringLike value that matches itself literally: *, ? and $ become policy-variable escapes.
+iam_literal() {
+  local value="$1" out="" char i
+  for ((i = 0; i < ${#value}; i++)); do
+    char="${value:i:1}"
+    # shellcheck disable=SC2016 # the IAM escapes are literal text
+    case "$char" in
+    '*') out+='${*}' ;;
+    '?') out+='${?}' ;;
+    '$') out+='${$}' ;;
+    *) out+="$char" ;;
+    esac
+  done
+  printf '%s' "$out"
+}
 
 # The Amazon Linux 2023 image that matches the instance type's architecture, checked before anything is created.
 if [[ -z ${AMI_SSM_PARAMETER:-} ]]; then
@@ -107,14 +180,21 @@ else
   agent_user="${NAME_PREFIX}-agent"
   emma_user="${NAME_PREFIX}-emma-read"
   bucket_arn="arn:aws:s3:::${BUCKET_NAME}"
+  policy_prefix="$(iam_literal "$object_prefix")"
+  bucket="$(json_string "$bucket_arn")"
+  console_keys="$(json_string "${policy_prefix}console/*")"
+  status_keys="$(json_string "${policy_prefix}status/*")"
+  console_objects="$(json_string "${bucket_arn}/${policy_prefix}console/*")"
+  raw_objects="$(json_string "${bucket_arn}/${policy_prefix}console/raw/*")"
+  status_object="$(json_string "${bucket_arn}/${policy_prefix}status/agent.json")"
 
   agent_policy="{\"Version\":\"2012-10-17\",\"Statement\":[
-{\"Effect\":\"Allow\",\"Action\":\"s3:ListBucket\",\"Resource\":\"${bucket_arn}\",\"Condition\":{\"StringLike\":{\"s3:prefix\":[\"${object_prefix}console/*\"]}}},
-{\"Effect\":\"Allow\",\"Action\":[\"s3:GetObject\",\"s3:PutObject\"],\"Resource\":\"${bucket_arn}/${object_prefix}console/*\"},
-{\"Effect\":\"Allow\",\"Action\":\"s3:PutObject\",\"Resource\":\"${bucket_arn}/${object_prefix}status/agent.json\"}]}"
+{\"Effect\":\"Allow\",\"Action\":\"s3:ListBucket\",\"Resource\":${bucket},\"Condition\":{\"StringLike\":{\"s3:prefix\":[${console_keys}]}}},
+{\"Effect\":\"Allow\",\"Action\":[\"s3:GetObject\",\"s3:PutObject\"],\"Resource\":${console_objects}},
+{\"Effect\":\"Allow\",\"Action\":\"s3:PutObject\",\"Resource\":${status_object}}]}"
   emma_policy="{\"Version\":\"2012-10-17\",\"Statement\":[
-{\"Effect\":\"Allow\",\"Action\":\"s3:ListBucket\",\"Resource\":\"${bucket_arn}\",\"Condition\":{\"StringLike\":{\"s3:prefix\":[\"${object_prefix}console/*\",\"${object_prefix}status/*\"]}}},
-{\"Effect\":\"Allow\",\"Action\":\"s3:GetObject\",\"Resource\":[\"${bucket_arn}/${object_prefix}console/raw/*\",\"${bucket_arn}/${object_prefix}status/agent.json\"]}]}"
+{\"Effect\":\"Allow\",\"Action\":\"s3:ListBucket\",\"Resource\":${bucket},\"Condition\":{\"StringLike\":{\"s3:prefix\":[${console_keys},${status_keys}]}}},
+{\"Effect\":\"Allow\",\"Action\":\"s3:GetObject\",\"Resource\":[${raw_objects},${status_object}]}]}"
 
   aws iam create-user --user-name "$agent_user"
   aws iam put-user-policy --user-name "$agent_user" --policy-name bucket-access --policy-document "$agent_policy"
@@ -166,6 +246,19 @@ sg_id="$(aws ec2 create-security-group --group-name "${NAME_PREFIX}-vm" --descri
   --vpc-id "$vpc_id" --query GroupId --output text)"
 ami_id="$(aws ssm get-parameter --name "$AMI_SSM_PARAMETER" --query Parameter.Value --output text)"
 
+# The agent settings go into the user data base64-encoded, so no value is read as shell source on the VM.
+agent_env_base64="$(
+  printf '%s=%s\n' \
+    AGENT_KEY_SOURCE aws-secrets-manager \
+    AGENT_KEY_AWS_SECRET_ID "$admin_secret_name" \
+    AGENT_KEY_AWS_REGION "$AWS_REGION" \
+    AGENT_BUCKET_ENDPOINT_URL "$BUCKET_ENDPOINT_URL" \
+    AGENT_BUCKET_REGION "$AWS_REGION" \
+    AGENT_BUCKET_NAME "$BUCKET_NAME" \
+    AGENT_BUCKET_PREFIX "$prefix" \
+    AGENT_BACKFILL_START_DATE "$AGENT_BACKFILL_START_DATE" | base64 | tr -d '\n'
+)"
+
 # Runs on first boot as root. The agent starts only when the emma signature of the pinned digest verifies.
 user_data="$(
   cat <<EOF
@@ -184,21 +277,12 @@ chmod 755 /usr/local/bin/cosign
 umask 077
 mkdir -p /etc/emma-agent
 aws secretsmanager get-secret-value --region ${AWS_REGION} --secret-id ${bucket_secret_name} --query SecretString --output text >/etc/emma-agent/bucket.env
-cat >/etc/emma-agent/agent.env <<'ENVFILE'
-AGENT_KEY_SOURCE=aws-secrets-manager
-AGENT_KEY_AWS_SECRET_ID=${admin_secret_name}
-AGENT_KEY_AWS_REGION=${AWS_REGION}
-AGENT_BUCKET_ENDPOINT_URL=${BUCKET_ENDPOINT_URL}
-AGENT_BUCKET_REGION=${AWS_REGION}
-AGENT_BUCKET_NAME=${BUCKET_NAME}
-AGENT_BUCKET_PREFIX=${prefix}
-AGENT_BACKFILL_START_DATE=${AGENT_BACKFILL_START_DATE}
-ENVFILE
+printf '%s' '${agent_env_base64}' | base64 -d >/etc/emma-agent/agent.env
 chmod 600 /etc/emma-agent/agent.env /etc/emma-agent/bucket.env
 if ! cosign verify --certificate-identity ${SIGNER_IDENTITY} --certificate-oidc-issuer ${SIGNER_ISSUER} ${IMAGE_REPOSITORY}@${AGENT_IMAGE_DIGEST}; then
   fail "signature check failed for ${IMAGE_REPOSITORY}@${AGENT_IMAGE_DIGEST}; the agent is not started"
 fi
-docker run -d --name emma-anthropic-import-agent --restart unless-stopped --read-only --cap-drop ALL --security-opt no-new-privileges --env-file /etc/emma-agent/agent.env --env-file /etc/emma-agent/bucket.env ${IMAGE_REPOSITORY}:${AGENT_VERSION}@${AGENT_IMAGE_DIGEST} serve
+docker run -d --name emma-anthropic-import-agent --restart unless-stopped --read-only --tmpfs /tmp:rw,noexec,nosuid,size=512m --cap-drop ALL --security-opt no-new-privileges --env-file /etc/emma-agent/agent.env --env-file /etc/emma-agent/bucket.env ${IMAGE_REPOSITORY}:${AGENT_VERSION}@${AGENT_IMAGE_DIGEST} serve
 EOF
 )"
 

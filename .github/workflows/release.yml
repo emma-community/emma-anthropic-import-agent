@@ -26,6 +26,8 @@ jobs:
       - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7
 
       - name: Checks and tests
+        env:
+          REQUIRE_DOCKER: "1"
         run: |
           uv sync --frozen
           uv run ruff check .
@@ -106,14 +108,28 @@ jobs:
         run: |
           set -o pipefail
           chart_dir="deploy/helm/${CHART_NAME}"
-          sed -i "s|^  digest: \"\"|  digest: \"${DIGEST}\"|" "${chart_dir}/values.yaml"
-          if ! grep -Eqx '  digest: "sha256:[0-9a-f]{64}"' "${chart_dir}/values.yaml"; then
-            echo "values.yaml has no image digest after the update" >&2
+          if ! printf '%s' "${DIGEST}" | grep -Eqx 'sha256:[0-9a-f]{64}'; then
+            echo "the build step returned no image digest: '${DIGEST}'" >&2
+            exit 1
+          fi
+          sed -i "s|^  digest: .*|  digest: \"${DIGEST}\"|" "${chart_dir}/values.yaml"
+          if [ "$(grep -c '^  digest: ' "${chart_dir}/values.yaml")" != 1 ] \
+            || ! grep -qxF "  digest: \"${DIGEST}\"" "${chart_dir}/values.yaml"; then
+            echo "values.yaml does not hold the image digest ${DIGEST}" >&2
             exit 1
           fi
           sed -i "s|^  tag: .*|  tag: \"${VERSION}\"|" "${chart_dir}/values.yaml"
           helm lint "${chart_dir}"
           helm package "${chart_dir}" --version "${VERSION}" --app-version "${VERSION}" --destination dist
+          helm template release "dist/${CHART_NAME}-${VERSION}.tgz" \
+            --set agent.backfillStartDate=2026-01-01 --set agent.key.existingSecret=check \
+            --set agent.bucket.existingSecret=check --set agent.bucket.name=check \
+            --set agent.bucket.endpointUrl=https://s3.us-east-1.amazonaws.com >rendered.yaml
+          images="$(sed -n 's/^ *image: //p' rendered.yaml | sort -u)"
+          if [ "${images}" != "\"${IMAGE}:${VERSION}@${DIGEST}\"" ]; then
+            echo "the packaged chart renders ${images}, not ${IMAGE}:${VERSION}@${DIGEST}" >&2
+            exit 1
+          fi
           echo "${GITHUB_TOKEN}" | helm registry login ghcr.io --username "${GITHUB_ACTOR}" --password-stdin
           helm push "dist/${CHART_NAME}-${VERSION}.tgz" "oci://${CHART_REPOSITORY}" 2>&1 | tee push.log
           echo "digest=$(sed -n 's/^Digest: //p' push.log)" >> "$GITHUB_OUTPUT"
@@ -122,6 +138,17 @@ jobs:
         env:
           DIGEST: ${{ steps.chart.outputs.digest }}
         run: cosign sign --yes "${CHART_REPOSITORY}/${CHART_NAME}@${DIGEST}"
+
+      - name: Verify the signatures
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+          CHART_DIGEST: ${{ steps.chart.outputs.digest }}
+        run: |
+          identity="https://github.com/emma-community/emma-anthropic-import-agent/.github/workflows/release.yml@refs/tags/v${VERSION}"
+          cosign verify --certificate-identity "${identity}" --certificate-oidc-issuer "${SIGNER_ISSUER}" "${IMAGE}@${DIGEST}"
+          cosign verify --certificate-identity "${identity}" --certificate-oidc-issuer "${SIGNER_ISSUER}" \
+            "${CHART_REPOSITORY}/${CHART_NAME}@${CHART_DIGEST}"
 
       - name: GitHub release
         env:

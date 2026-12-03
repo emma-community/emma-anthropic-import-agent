@@ -2,7 +2,9 @@ import gzip
 import json
 import logging
 import re
+import tempfile
 from datetime import UTC, date, datetime
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -11,10 +13,24 @@ import pytest
 from botocore.exceptions import ClientError
 
 from finops_anthropic_import_agent import __version__
-from finops_anthropic_import_agent.anthropic import API_KEYS, COST_REPORT, ME, USAGE_REPORT, USERS, WORKSPACES
+from finops_anthropic_import_agent import run as run_module
+from finops_anthropic_import_agent.anthropic import (
+    API_KEYS,
+    COST_REPORT,
+    ENDPOINTS,
+    ME,
+    USAGE_REPORT,
+    USERS,
+    WORKSPACES,
+    Fetched,
+    request_params,
+)
 from finops_anthropic_import_agent.config import AgentConfig
+from finops_anthropic_import_agent.errors import BucketError
+from finops_anthropic_import_agent.planner import Period, parse_file_name
 from finops_anthropic_import_agent.run import RunResult, run_once
 from finops_anthropic_import_agent.storage import Storage
+from finops_anthropic_import_agent.writers import build_envelope, to_bytes
 from tests import schemas
 from tests.helpers import (
     ALL_ENDPOINTS,
@@ -579,3 +595,186 @@ def test_req_2162_22_unreadable_key_store_is_no_key(
     assert (document["keyCheck"], document["lastError"]) == ("NOT_CHECKED", None)
     warnings = [record.getMessage() for record in caplog.records if record.levelno == logging.WARNING]
     assert any(message.startswith("Admin API key source aws-secrets-manager unreadable: ") for message in warnings)
+
+
+def test_req_2162_22_listing_after_upload_fails_status_still_written(storage: Storage, clock: FakeClock) -> None:
+    listings = 0
+    real_list = storage.list_console
+
+    def list_console(partition: str = "console/raw/") -> Any:
+        nonlocal listings
+        listings += 1
+        if listings == 1:
+            return real_list(partition)
+        raise KeyError("Contents")
+
+    puts = put_calls(storage)
+    storage.list_console = list_console  # type: ignore[method-assign]
+    result = go(make_config(AGENT_BACKFILL_START_DATE="2026-11-10"), storage, FakeAnthropic(), clock)
+    assert listings == 2
+    assert result.written == ["console/raw/2026-11/2026-11-10_2026-11-23_20261124T020304Z.json"]
+    assert [path for path in puts if path.endswith("/status/agent.json")]
+    document = status(storage)
+    assert document["lastError"] == {
+        "code": "ANTHROPIC_UNAVAILABLE",
+        "message": "run failed: KeyError: 'Contents'",
+        "at": "2026-11-24T02:03:04Z",
+    }
+    assert document["keyCheck"] == "OK"
+    assert document["lastSuccessAt"] is None
+
+
+@pytest.mark.parametrize("body", [b"<html>not json</html>", b'["not", "an", "object"]'])
+def test_req_2162_22_unreadable_body_status(storage: Storage, clock: FakeClock, body: bytes) -> None:
+    fake = FakeAnthropic({USERS: lambda request, index: httpx.Response(200, content=body)})
+    go(make_config(AGENT_BACKFILL_START_DATE="2026-11-10"), storage, fake, clock)
+    assert keys(storage) == []
+    document = status(storage)
+    assert document["lastError"]["code"] == "ANTHROPIC_UNAVAILABLE"
+    assert document["lastError"]["message"] == "GET /v1/organizations/users returned a body that is not a JSON object"
+
+
+def test_req_2162_22_bucket_error_from_listing_after_upload(storage: Storage, clock: FakeClock) -> None:
+    real_list = storage.list_console
+    listings: list[int] = []
+
+    def list_console(partition: str = "console/raw/") -> Any:
+        listings.append(1)
+        if len(listings) == 1:
+            return real_list(partition)
+        raise BucketError("list of console/ failed: AccessDenied")
+
+    puts = put_calls(storage)
+    storage.list_console = list_console  # type: ignore[method-assign]
+    result = go(make_config(AGENT_BACKFILL_START_DATE="2026-11-10"), storage, FakeAnthropic(), clock)
+    assert len(listings) == 2
+    assert len(result.written) == 1
+    assert [path for path in puts if path.endswith("/status/agent.json")]
+    assert status(storage)["lastError"] == {
+        "code": "BUCKET_WRITE_FAILED",
+        "message": "list of console/ failed: AccessDenied",
+        "at": "2026-11-24T02:03:04Z",
+    }
+
+
+def test_req_2162_22_failed_listing_after_upload_keeps_the_earlier_listing(storage: Storage, clock: FakeClock) -> None:
+    earlier = "console/raw/2026-11/2026-11-10_2026-11-22_20261123T020304Z.json"
+    storage.put(
+        earlier, json.dumps({"requests": [{"endpoint": ME, "pages": [{"id": "org-old", "name": "Old"}]}]}).encode()
+    )
+    [stored] = storage.list_console()
+    real_list = storage.list_console
+    listings: list[int] = []
+
+    def list_console(partition: str = "console/raw/") -> Any:
+        listings.append(1)
+        if len(listings) == 1:
+            return real_list(partition)
+        raise KeyError("Contents")
+
+    storage.list_console = list_console  # type: ignore[method-assign]
+    result = go(make_config(), storage, FakeAnthropic(), clock)
+    assert len(listings) == 2
+    assert result.written
+    document = status(storage)
+    assert document["lastError"]["code"] == "ANTHROPIC_UNAVAILABLE"
+    assert document["lastSuccessAt"] == stored.last_modified.strftime("%Y-%m-%dT%H:%M:%SZ")
+    assert (document["organizationId"], document["organizationName"]) == ("org-1", "Acme")
+
+
+def _expected_console_bytes(start: date, end: date, kind: str, complete: bool) -> bytes:
+    period = Period(start, end, kind, complete)
+    requests = {
+        endpoint: Fetched(endpoint, request_params(endpoint, start, end), [default_body(endpoint)])
+        for endpoint in ENDPOINTS
+    }
+    return to_bytes(build_envelope(period, "org-1", NOW, requests))
+
+
+def test_req_2162_05_large_period_spools_to_a_file_and_uploads_once(
+    storage: Storage, clock: FakeClock, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    spool_dir = tmp_path / "tmp"
+    spool_dir.mkdir()
+    rolled: list[Any] = []
+    real_temporary_file = tempfile.TemporaryFile
+
+    def temporary_file(*args: Any, **kwargs: Any) -> Any:
+        rolled.append(kwargs.get("dir"))
+        return real_temporary_file(*args, **kwargs)
+
+    monkeypatch.setattr(run_module, "SPOOL_BYTES", 256)
+    monkeypatch.setattr(tempfile, "tempdir", str(spool_dir))
+    monkeypatch.setattr(tempfile, "TemporaryFile", temporary_file)
+    puts = put_calls(storage)
+    result = go(make_config(AGENT_BACKFILL_START_DATE="2026-11-10"), storage, FakeAnthropic(), clock)
+    assert result.error is None
+    [path] = result.written
+    assert rolled
+    assert [item for item in puts if "/console/" in item] == [f"/{path}"]
+    assert storage.get(path) == _expected_console_bytes(date(2026, 11, 10), date(2026, 11, 23), "BACKFILL", True)
+    assert list(spool_dir.iterdir()) == []
+
+
+def test_req_2162_05_unwritable_tmp_fails_the_run_without_a_file(
+    storage: Storage, clock: FakeClock, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    def no_temporary_file(*args: Any, **kwargs: Any) -> Any:
+        raise OSError(30, "Read-only file system")
+
+    monkeypatch.setattr(run_module, "SPOOL_BYTES", 256)
+    monkeypatch.setattr(tempfile, "TemporaryFile", no_temporary_file)
+    puts = put_calls(storage)
+    result = go(make_config(AGENT_BACKFILL_START_DATE="2026-11-10"), storage, FakeAnthropic(), clock)
+    assert result.written == []
+    assert [item for item in puts if "/console/" in item] == []
+    assert status(storage)["lastError"]["message"] == "run failed: OSError: [Errno 30] Read-only file system"
+
+
+def _list_prefixes(storage: Storage) -> list[str]:
+    prefixes: list[str] = []
+    storage.client.meta.events.register_first(
+        "before-parameter-build.s3.ListObjectsV2", lambda params, **kw: prefixes.append(params["Prefix"])
+    )
+    return prefixes
+
+
+def _status_from_a_full_console_listing(storage: Storage, document: dict[str, Any]) -> dict[str, Any]:
+    """The status the agent wrote before, when it listed all of console/ after the run."""
+    listed = storage.client.list_objects_v2(Bucket=BUCKET, Prefix="console/").get("Contents", [])
+    agent_files = [item for item in listed if parse_file_name(item["Key"])]
+    newest = max(agent_files, key=lambda item: item["LastModified"], default=None)
+    return {
+        **document,
+        "lastSuccessAt": newest["LastModified"].strftime("%Y-%m-%dT%H:%M:%SZ") if newest else None,
+    }
+
+
+@pytest.mark.parametrize("fail_month", [None, 10])
+def test_req_2162_05_listing_only_console_raw_and_written_partitions(
+    storage: Storage, clock: FakeClock, fail_month: int | None
+) -> None:
+    storage.client.put_object(Bucket=BUCKET, Key="console/other/notes.json", Body=b"{}")
+    storage.client.put_object(Bucket=BUCKET, Key="console/raw/2026-08/sub/folder.json", Body=b"{}")
+    storage.put("console/raw/2026-08/2026-08-01_2026-08-31_20260901T010000Z.json", b'{"requests": []}')
+
+    def fail_in_october(request: httpx.Request, index: int) -> httpx.Response:
+        if fail_month and request.url.params["starting_at"].startswith(f"2026-{fail_month}-"):
+            return httpx.Response(404)
+        return httpx.Response(200, json=default_body(COST_REPORT))
+
+    prefixes = _list_prefixes(storage)
+    result = go(make_config(), storage, FakeAnthropic({COST_REPORT: fail_in_october}), clock)
+    written_months = sorted({path.split("/")[2] for path in result.written})
+    assert written_months == (["2026-09"] if fail_month else ["2026-09", "2026-10"])
+    assert (result.error is not None) == bool(fail_month)
+    assert prefixes == ["console/raw/"] + [f"console/raw/{month}/" for month in written_months]
+    document = status(storage)
+    assert document == _status_from_a_full_console_listing(storage, document)
+    assert document["lastSuccessAt"] is not None
+
+
+def test_req_2162_05_no_file_written_lists_once(storage: Storage, clock: FakeClock) -> None:
+    prefixes = _list_prefixes(storage)
+    go(make_config(), storage, FakeAnthropic({ME: lambda request, index: httpx.Response(401)}), clock)
+    assert prefixes == ["console/raw/"]

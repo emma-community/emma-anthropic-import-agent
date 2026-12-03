@@ -2,9 +2,12 @@
 
 import io
 import tarfile
+import time
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
+import pytest
 from docker.errors import ImageNotFound
 from docker.models.containers import Container
 from testcontainers.core.docker_client import DockerClient
@@ -17,6 +20,18 @@ COSIGN_IMAGE = "ghcr.io/sigstore/cosign/cosign@sha256:fe84ab87222b60d2d87f5efcb8
 BASH_IMAGE = "bash@sha256:2cf7ddaf5f6369c16a0359e3bd48e54ada211a2e4e90d87532ad2958d642bdd5"
 
 REPO = Path(__file__).resolve().parent.parent
+REQUIRE_DOCKER = "REQUIRE_DOCKER"
+
+
+def require_docker_daemon(environ: Mapping[str, str]) -> None:
+    """Skips the calling test when no Docker daemon answers, or fails it when REQUIRE_DOCKER=1 (the release checks)."""
+    try:
+        DockerClient().client.ping()
+    except Exception as exc:  # no docker package socket, no daemon, wrong DOCKER_HOST
+        reason = f"Docker is not available ({type(exc).__name__})"
+        if environ.get(REQUIRE_DOCKER) == "1":
+            pytest.fail(f"{reason}; {REQUIRE_DOCKER}=1 requires the integration tests to run")
+        pytest.skip(f"{reason}; run the integration tests with Docker")
 
 
 @dataclass(frozen=True)
@@ -79,9 +94,26 @@ def run_tool(
         if files:
             container.put_archive("/", _archive(files, modes or {}))
         container.start()
-        result = container.wait(timeout=timeout)
+        exit_code = wait_for_exit(container, timeout)
         stdout = container.logs(stdout=True, stderr=False).decode(errors="replace")
         stderr = container.logs(stdout=False, stderr=True).decode(errors="replace")
-        return ToolResult(int(result["StatusCode"]), stdout, stderr)
+        return ToolResult(exit_code, stdout, stderr)
     finally:
         container.remove(force=True)
+
+
+def wait_for_exit(container: Container, timeout: int) -> int:
+    """Polls the container state instead of the blocking wait call.
+
+    Docker Desktop sometimes never answers a wait request for a container that has already exited,
+    so a blocking wait can hang until its timeout even though the tool finished.
+    """
+    deadline = time.monotonic() + timeout
+    while True:
+        container.reload()
+        state = container.attrs["State"]
+        if state["Status"] in ("exited", "dead"):
+            return int(state["ExitCode"])
+        if time.monotonic() > deadline:
+            raise TimeoutError(f"container {container.short_id} still {state['Status']} after {timeout} s")
+        time.sleep(0.1)

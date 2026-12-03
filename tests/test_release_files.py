@@ -8,7 +8,7 @@ from typing import Any
 import pytest
 import yaml
 
-from tests.docker_tools import BASH_IMAGE, run_tool
+from tests.docker_tools import HELM_IMAGE, ToolResult, run_tool
 
 REPO = Path(__file__).resolve().parent.parent
 WORKFLOWS = REPO / ".github" / "workflows"
@@ -206,28 +206,113 @@ def test_req_2162_21_chart_push_fails_on_errors() -> None:
     run = _chart_step_run()
     assert run.index("set -o pipefail") < run.index('helm push "dist/')
     assert 'helm push "dist/${CHART_NAME}-${VERSION}.tgz" "oci://${CHART_REPOSITORY}" 2>&1 | tee push.log' in run
-    digest_sed = run.index('sed -i "s|^  digest:')
-    check = run.index('grep -Eqx \'  digest: "sha256:[0-9a-f]{64}"\' "${chart_dir}/values.yaml"')
-    assert digest_sed < check < run.index("helm package")
-    assert "exit 1" in run[check : run.index("helm package")]
+    build_digest = run.index("""printf '%s' "${DIGEST}" | grep -Eqx 'sha256:[0-9a-f]{64}'""")
+    digest_sed = run.index('sed -i "s|^  digest: .*|  digest: \\"${DIGEST}\\"|"')
+    equal = run.index('grep -qxF "  digest: \\"${DIGEST}\\"" "${chart_dir}/values.yaml"')
+    rendered = run.index('if [ "${images}" != "\\"${IMAGE}:${VERSION}@${DIGEST}\\"" ]; then')
+    assert build_digest < digest_sed < equal < run.index("helm package") < rendered < run.index("helm push")
+    assert 'helm template release "dist/${CHART_NAME}-${VERSION}.tgz"' in run
+    assert "grep -Eqx '  digest:" not in run
+
+
+def test_req_2162_21_release_verifies_signatures() -> None:
+    steps = _steps(_workflow("release.yml"), "release")
+    verify = steps[_step_index(steps, "Verify the signatures")]
+    assert _step_index(steps, "Sign the chart") < _step_index(steps, "Verify the signatures")
+    assert _step_index(steps, "Verify the signatures") < _step_index(steps, "GitHub release")
+    assert verify["env"] == {
+        "VERSION": "${{ steps.version.outputs.version }}",
+        "DIGEST": "${{ steps.build.outputs.digest }}",
+        "CHART_DIGEST": "${{ steps.chart.outputs.digest }}",
+    }
+    run = verify["run"]
+    assert f'identity="{IDENTITY}${{VERSION}}"' in run
+    assert (
+        'cosign verify --certificate-identity "${identity}" --certificate-oidc-issuer "${SIGNER_ISSUER}" '
+        '"${IMAGE}@${DIGEST}"' in run
+    )
+    assert '"${CHART_REPOSITORY}/${CHART_NAME}@${CHART_DIGEST}"' in run
+    assert run.count("cosign verify") == 2
+    assert "|| true" not in run and "continue-on-error" not in verify
+
+
+def test_req_2162_21_release_checks_require_docker() -> None:
+    steps = _steps(_workflow("release.yml"), "checks")
+    assert steps[_step_index(steps, "Checks and tests")]["env"] == {"REQUIRE_DOCKER": "1"}
+    assert "REQUIRE_DOCKER" not in (WORKFLOWS / "build.yml").read_text(encoding="utf-8")
+
+
+def _run_chart_step(values: bytes, digest: str) -> tuple[ToolResult, str]:
+    run = _chart_step_run()
+    up_to_push = run[: run.index('echo "${GITHUB_TOKEN}"')]
+    driver = up_to_push + '\necho "==values"\ncat "${chart_dir}/values.yaml"\n'
+    files: dict[str, Path | bytes] = {
+        "/work/deploy/helm/emma-anthropic-import-agent": CHART,
+        "/work/deploy/helm/emma-anthropic-import-agent/values.yaml": values,
+        "/work/step.sh": driver.encode(),
+    }
+    result = run_tool(
+        HELM_IMAGE,
+        ["-e", "/work/step.sh"],
+        entrypoint=["sh"],
+        files=files,
+        environment={
+            "CHART_NAME": "emma-anthropic-import-agent",
+            "IMAGE": "ghcr.io/emma-community/emma-anthropic-import-agent",
+            "DIGEST": digest,
+            "VERSION": "1.0.0",
+        },
+        working_dir="/work",
+    )
+    return result, result.stdout.partition("==values\n")[2]
+
+
+NEW_DIGEST = "sha256:" + "ab" * 32
+STALE_DIGEST = "sha256:" + "cd" * 32
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize(("digest", "exit_code"), [("sha256:" + "ab" * 32, 0), ("", 1), ("sha256:short", 1)])
-def test_req_2162_21_chart_step_rejects_missing_digest(docker_daemon: None, digest: str, exit_code: int) -> None:
-    run = _chart_step_run()
-    up_to_package = run[: run.index("helm lint")]
-    files: dict[str, Path | bytes] = {
-        "/work/deploy/helm/emma-anthropic-import-agent/values.yaml": CHART / "values.yaml",
-        "/work/step.sh": up_to_package.encode(),
+@pytest.mark.parametrize("current", ['""', f'"{STALE_DIGEST}"'])
+def test_req_2162_21_chart_step_writes_the_build_digest(docker_daemon: None, current: str) -> None:
+    values = (CHART / "values.yaml").read_text(encoding="utf-8").replace('  digest: ""', f"  digest: {current}")
+    assert f"  digest: {current}\n" in values
+    result, written = _run_chart_step(values.encode(), NEW_DIGEST)
+    assert result.exit_code == 0, result.stdout + result.stderr
+    assert yaml.safe_load(written)["image"] == {
+        "repository": "ghcr.io/emma-community/emma-anthropic-import-agent",
+        "tag": "1.0.0",
+        "digest": NEW_DIGEST,
     }
-    result = run_tool(
-        BASH_IMAGE,
-        ["bash", "-e", "/work/step.sh"],
-        files=files,
-        environment={"CHART_NAME": "emma-anthropic-import-agent", "DIGEST": digest, "VERSION": "1.0.0"},
-        working_dir="/work",
+    assert STALE_DIGEST not in written
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("digest", ["", "sha256:short", "sha256:" + "AB" * 32])
+def test_req_2162_21_chart_step_rejects_a_bad_build_digest(docker_daemon: None, digest: str) -> None:
+    values = (CHART / "values.yaml").read_text(encoding="utf-8").replace('  digest: ""', f'  digest: "{STALE_DIGEST}"')
+    result, _ = _run_chart_step(values.encode(), digest)
+    assert result.exit_code == 1, result.stdout + result.stderr
+    assert f"the build step returned no image digest: '{digest}'" in result.stderr
+
+
+@pytest.mark.integration
+def test_req_2162_21_chart_step_rejects_two_digest_lines(docker_daemon: None) -> None:
+    values = (CHART / "values.yaml").read_text(encoding="utf-8") + 'other:\n  digest: ""\n'
+    result, _ = _run_chart_step(values.encode(), NEW_DIGEST)
+    assert result.exit_code == 1, result.stdout + result.stderr
+    assert f"values.yaml does not hold the image digest {NEW_DIGEST}" in result.stderr
+
+
+@pytest.mark.integration
+def test_req_2162_21_chart_step_rejects_a_different_rendered_image(docker_daemon: None) -> None:
+    values = (
+        (CHART / "values.yaml")
+        .read_text(encoding="utf-8")
+        .replace("repository: ghcr.io/emma-community/emma-anthropic-import-agent", "repository: ghcr.io/someone/else")
     )
-    assert result.exit_code == exit_code, result.stdout + result.stderr
-    if exit_code:
-        assert "values.yaml has no image digest after the update" in result.stderr
+    result, _ = _run_chart_step(values.encode(), NEW_DIGEST)
+    assert result.exit_code == 1, result.stdout + result.stderr
+    assert (
+        f'the packaged chart renders "ghcr.io/someone/else:1.0.0@{NEW_DIGEST}", '
+        f"not ghcr.io/emma-community/emma-anthropic-import-agent:1.0.0@{NEW_DIGEST}"
+    ) in result.stderr

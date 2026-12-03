@@ -254,3 +254,100 @@ def test_req_2032_03_masking_in_errors(clock: FakeClock) -> None:
     assert mask(f"x {KEY} y") == "x *** y"
     assert KEY not in repr(SecretValue(KEY))
     assert KEY not in f"{SecretValue(KEY)}"
+
+
+@pytest.mark.parametrize("failing", ["write", "fsync", "replace"])
+def test_req_2032_03_failed_set_key_keeps_the_old_key(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failing: str
+) -> None:
+    path = key_file(tmp_path, 0o600, "old-key")
+
+    def fail(*args: Any, **kwargs: Any) -> Any:
+        raise OSError(28, "No space left on device")
+
+    if failing == "write":
+        real_fdopen = os.fdopen
+
+        def fdopen(fd: int, *args: Any, **kwargs: Any) -> Any:
+            handle = real_fdopen(fd, *args, **kwargs)
+            handle.write = fail
+            return handle
+
+        monkeypatch.setattr(cli.os, "fdopen", fdopen)
+    else:
+        monkeypatch.setattr(cli.os, failing, fail)
+    with pytest.raises(OSError, match="No space left on device"):
+        cli.write_key_file(str(path), KEY)
+    monkeypatch.undo()
+    assert path.read_text() == "old-key"
+    assert stat.S_IMODE(os.stat(path).st_mode) == 0o600
+    assert sorted(item.name for item in tmp_path.iterdir()) == ["admin.key"]
+
+
+def test_req_2032_03_interrupted_set_key_keeps_the_old_key(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    path = key_file(tmp_path, 0o600, "old-key")
+
+    def interrupt(*args: Any, **kwargs: Any) -> None:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(cli.os, "fsync", interrupt)
+    with pytest.raises(KeyboardInterrupt):
+        cli.write_key_file(str(path), KEY)
+    monkeypatch.undo()
+    assert path.read_text() == "old-key"
+    assert sorted(item.name for item in tmp_path.iterdir()) == ["admin.key"]
+
+
+def test_req_2032_03_set_key_replaces_the_file_with_a_new_one(tmp_path: Path) -> None:
+    path = key_file(tmp_path, 0o644, "old-key")
+    before = os.stat(path).st_ino
+    cli.write_key_file(str(path), KEY)
+    assert path.read_text() == KEY
+    assert stat.S_IMODE(os.stat(path).st_mode) == 0o600
+    assert os.stat(path).st_ino != before
+    assert sorted(item.name for item in tmp_path.iterdir()) == ["admin.key"]
+
+
+def test_req_2032_03_mode_check_is_on_the_opened_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    loose = key_file(tmp_path, 0o644)
+    real_stat = os.stat
+
+    def stat_says_0600(path: Any, *args: Any, **kwargs: Any) -> Any:
+        result = real_stat(path, *args, **kwargs)
+        return os.stat_result((stat.S_IFREG | 0o600, *tuple(result)[1:]))
+
+    monkeypatch.setattr(os, "stat", stat_says_0600)
+    with pytest.raises(ConfigError, match="has mode 0644; it must be 0600 or 0400"):
+        check_key_file_mode(str(loose))
+    assert read_key(KeySource("file", file_path=str(loose)), env={}, proxy_for=no_proxy) is None
+
+
+def test_req_2032_03_key_read_from_the_checked_descriptor(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    path = key_file(tmp_path, 0o600, "checked-key")
+    swapped = tmp_path / "swapped.key"
+    swapped.write_text("swapped-key")
+    swapped.chmod(0o644)
+    real_fstat = os.fstat
+
+    def fstat_then_swap(fd: int) -> Any:
+        result = real_fstat(fd)
+        if swapped.exists():
+            os.replace(swapped, path)
+        return result
+
+    monkeypatch.setattr(os, "fstat", fstat_then_swap)
+    key = read_key(KeySource("file", file_path=str(path)), env={}, proxy_for=no_proxy)
+    assert key is not None
+    assert key.reveal() == "checked-key"
+    assert path.read_text() == "swapped-key"
+
+
+@pytest.mark.parametrize("kind", ["directory", "fifo"])
+def test_req_2032_03_key_file_must_be_a_regular_file(tmp_path: Path, kind: str) -> None:
+    path = tmp_path / "admin.key"
+    if kind == "directory":
+        path.mkdir(mode=0o700)
+    else:
+        os.mkfifo(path, 0o600)
+    with pytest.raises(ConfigError, match="is not a regular file"):
+        check_key_file_mode(str(path))

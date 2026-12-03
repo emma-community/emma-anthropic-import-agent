@@ -1,14 +1,15 @@
+import os
 from collections.abc import Iterator
 from pathlib import Path
 
 import boto3
 import pytest
 from moto import mock_aws
-from testcontainers.core.docker_client import DockerClient
 from testcontainers.core.image import DockerImage
 
 from finops_anthropic_import_agent.masking import install_log_masking
 from finops_anthropic_import_agent.storage import Storage
+from tests.docker_tools import require_docker_daemon
 from tests.helpers import BUCKET, FakeClock, make_config, make_storage
 
 
@@ -45,11 +46,8 @@ def public_dns(monkeypatch: pytest.MonkeyPatch) -> None:
 
 @pytest.fixture(scope="session")
 def docker_daemon() -> None:
-    """Skips the integration tests, with the reason, when no Docker daemon answers."""
-    try:
-        DockerClient().client.ping()
-    except Exception as exc:  # no docker package socket, no daemon, wrong DOCKER_HOST
-        pytest.skip(f"Docker is not available ({type(exc).__name__}); run the integration tests with Docker")
+    """Skips the integration tests, with the reason, when no Docker daemon answers; fails them when REQUIRE_DOCKER=1."""
+    require_docker_daemon(os.environ)
 
 
 @pytest.fixture(scope="session")

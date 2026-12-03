@@ -26,6 +26,7 @@ from testcontainers.core.container import DockerContainer
 from testcontainers.core.network import Network
 from testcontainers.core.wait_strategies import HttpWaitStrategy, LogMessageWaitStrategy
 
+from tests.docker_tools import wait_for_exit
 from tests.helpers import ALL_ENDPOINTS, BUCKET, KEY, MINIO_IMAGE, PYTHON_IMAGE, default_body
 from tests.schemas import (
     AGENT_STATUS,
@@ -210,7 +211,7 @@ def _agent_run(pki: Pki, tmp_path: Path, agent_image: str, anthropic_status: int
             )
             host_s3.create_bucket(Bucket=BUCKET)
             with agent:
-                exit_code = int(agent.get_wrapped_container().wait(timeout=RUN_TIMEOUT)["StatusCode"])
+                exit_code = wait_for_exit(agent.get_wrapped_container(), RUN_TIMEOUT)
                 agent_logs = b"".join(agent.get_logs()).decode(errors="replace")
             listed = host_s3.list_objects_v2(Bucket=BUCKET).get("Contents", [])
             objects = {

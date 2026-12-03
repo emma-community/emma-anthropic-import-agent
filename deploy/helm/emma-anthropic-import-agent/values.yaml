@@ -48,12 +48,9 @@ agent:
     http: ""
     noProxy: ""
 
-firstRun:
-  # The first-run Job is deleted this many seconds after it finishes.
-  ttlSecondsAfterFinished: 3600
-
-# Added to every pod: the daily CronJob, the first-run Job and the re-fetch Job. Azure workload identity needs
-# podLabels `azure.workload.identity/use: "true"`.
+# Added to every pod: the daily CronJob, the first-run Job and the re-fetch Job. Values are rendered as strings.
+# A podLabels key that equals a chart label (app.kubernetes.io/*, helm.sh/chart) is ignored: the chart label wins.
+# Azure workload identity needs podLabels `azure.workload.identity/use: "true"`.
 podLabels: {}
 podAnnotations: {}
 
@@ -64,6 +61,10 @@ resources:
   limits:
     cpu: "1"
     memory: 512Mi
+
+# Size of the writable /tmp (an emptyDir on the node's disk): a console file larger than 16 MiB is built there
+# before its upload. The root filesystem stays read-only.
+tmpSizeLimit: 1Gi
 
 extraVolumes: []
 extraVolumeMounts: []

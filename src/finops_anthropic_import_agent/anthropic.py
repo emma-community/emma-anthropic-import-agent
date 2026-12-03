@@ -127,14 +127,13 @@ def _failure(path: str, response: httpx.Response | None, cause: Exception | None
     return RunError(code, text, status)
 
 
-def _json_object(path: str, response: httpx.Response) -> dict[str, Any]:
+def _json_object(response: httpx.Response) -> dict[str, Any] | None:
+    """The body as a JSON object, or None when it is not JSON or not an object."""
     try:
         body = response.json()
-    except ValueError as exc:
-        raise RunError(ANTHROPIC_REQUEST_FAILED, f"GET {path} returned a body that is not JSON") from exc
-    if not isinstance(body, dict):
-        raise RunError(ANTHROPIC_REQUEST_FAILED, f"GET {path} returned a body that is not a JSON object")
-    return body
+    except ValueError, RecursionError:  # RecursionError: nesting deeper than the JSON parser allows
+        return None
+    return body if isinstance(body, dict) else None
 
 
 class AnthropicClient:
@@ -163,7 +162,8 @@ class AnthropicClient:
         self._http.close()
 
     def _get_page(self, path: str, params: dict[str, Any]) -> dict[str, Any]:
-        """One page, re-attempted up to MAX_RETRIES times for HTTP 429, HTTP 5xx and any httpx error."""
+        """One page, re-attempted up to MAX_RETRIES times for HTTP 429, HTTP 5xx, any httpx error and a 2xx body that
+        is not a JSON object."""
         for attempt in range(MAX_RETRIES + 1):
             response: httpx.Response | None = None
             cause: Exception | None = None
@@ -172,15 +172,26 @@ class AnthropicClient:
             except httpx.HTTPError as exc:
                 cause = exc
             if response is not None and response.is_success:
-                return _json_object(path, response)
+                body = _json_object(response)
+                if body is not None:
+                    return body
+                if attempt == MAX_RETRIES:
+                    raise RunError(ANTHROPIC_UNAVAILABLE, f"GET {path} returned a body that is not a JSON object")
+                self._sleep(float(DEFAULT_WAIT_SECONDS))
+                continue
             transient = response is None or response.status_code == 429 or response.status_code >= 500
             if not transient or attempt == MAX_RETRIES:
                 raise _failure(path, response, cause)
             self._sleep(_retry_wait(response))
         raise AssertionError("unreachable")  # pragma: no cover
 
-    def fetch(self, endpoint: str, start: date, end: date) -> Fetched:
-        """Fetch every page of one of the six endpoints for the period."""
+    def fetch(
+        self, endpoint: str, start: date, end: date, on_page: Callable[[dict[str, Any]], None] | None = None
+    ) -> Fetched:
+        """Fetch every page of one of the six endpoints for the period.
+
+        With `on_page`, each page is handed to it in order and not kept, and the result has no pages.
+        """
         if endpoint not in ENDPOINTS:
             raise ValueError(f"{endpoint} is not one of the agent's requests")
         first = request_params(endpoint, start, end)
@@ -189,7 +200,10 @@ class AnthropicClient:
         cursors: set[str] = set()
         while True:
             body = self._get_page(endpoint, params)
-            pages.append(body)
+            if on_page is None:
+                pages.append(body)
+            else:
+                on_page(body)
             cursor = _next_cursor(endpoint, body)
             if cursor is None:
                 return Fetched(endpoint, first, pages)

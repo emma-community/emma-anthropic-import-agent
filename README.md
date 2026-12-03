@@ -60,7 +60,7 @@ AWS_REGION=eu-central-1 BUCKET_NAME=my-emma-agent-bucket AGENT_BACKFILL_START_DA
   AGENT_IMAGE_DIGEST=sha256:<digest> deploy/aws/install.sh
 ```
 
-The script asks for the Admin API key. Optional variables: `AGENT_BUCKET_PREFIX`, `BUCKET_ENDPOINT_URL`, `NAME_PREFIX` (default `emma-anthropic-agent`), `INSTANCE_TYPE` (default `t3.micro`), `AMI_SSM_PARAMETER` (default: the Amazon Linux 2023 parameter for the instance type's architecture), `VPC_ID`, `SUBNET_ID` (the VM's subnet; it must be in `VPC_ID` when both are set, and without `VPC_ID` the security group goes into the subnet's VPC; default: the default subnet of the default VPC; the subnet needs outbound internet access through a public IP or a NAT gateway), `ENABLE_SSM` (`true` or `false`, default `false`). The VM runs the agent at start and then once a day at a per-installation minute between 00:00 and 05:59 UTC; the script does not set `AGENT_RUN_TIME`.
+The script asks for the Admin API key. Optional variables: `AGENT_BUCKET_PREFIX`, `BUCKET_ENDPOINT_URL`, `NAME_PREFIX` (default `emma-anthropic-agent`), `INSTANCE_TYPE` (default `t3.micro`), `AMI_SSM_PARAMETER` (default: the Amazon Linux 2023 parameter for the instance type's architecture), `VPC_ID` (needs `SUBNET_ID`), `SUBNET_ID` (the VM's subnet; it must be in `VPC_ID` when both are set, and without `VPC_ID` the security group goes into the subnet's VPC; default: the default subnet of the default VPC; the subnet needs outbound internet access through a public IP or a NAT gateway), `ENABLE_SSM` (`true` or `false`, default `false`). Before it creates anything, the script checks the format of the region, bucket name (S3 naming rules; with `SKIP_BUCKET_SETUP=true` only no spaces or line breaks, since other S3-compatible storage may name buckets differently), start date, instance type, `NAME_PREFIX` (letters, digits and `+=.@_-`), image digest and the VPC and subnet ids. The path prefix may be any text and the endpoint URL any `https://` URL, each on one line: a line break is rejected, because Docker's `--env-file` holds one line per variable. The VM runs the agent at start and then once a day at a per-installation minute between 00:00 and 05:59 UTC; the script does not set `AGENT_RUN_TIME`.
 
 To use an existing bucket in any S3-compatible storage with keys you created by hand, set `SKIP_BUCKET_SETUP=true` and `BUCKET_NAME`, `BUCKET_ENDPOINT_URL`. The script then creates no bucket and no user, asks for the agent access key id and secret, still creates the secrets, role and VM, and prints a note instead of emma's read-only key: create that key yourself with the rights above.
 
@@ -72,15 +72,27 @@ The VM has no inbound rule; connect with AWS Systems Manager Session Manager. Th
 
 ```
 docker rm -f emma-anthropic-import-agent
-docker run -d --name emma-anthropic-import-agent --restart unless-stopped --read-only --cap-drop ALL \
-  --security-opt no-new-privileges --env-file /etc/emma-agent/agent.env --env-file /etc/emma-agent/bucket.env \
+docker run -d --name emma-anthropic-import-agent --restart unless-stopped --read-only \
+  --tmpfs /tmp:rw,noexec,nosuid,size=512m --cap-drop ALL --security-opt no-new-privileges --env-file /etc/emma-agent/agent.env --env-file /etc/emma-agent/bucket.env \
   ghcr.io/emma-community/emma-anthropic-import-agent:1.0.0@sha256:<digest> serve
 ```
 
 1. Upgrade: take the new version and its image digest from the release notes, run the `cosign verify` command of that version on the VM (see [Versions and signatures](#versions-and-signatures)), and recreate the container with the new version and digest in the image reference. Do not start the new image when the check fails.
 2. Run time: add `AGENT_RUN_TIME=HH:MM` (UTC) to `/etc/emma-agent/agent.env` and recreate the container.
 3. Admin API key: store the new key in the secret `<NAME_PREFIX>/admin-api-key` (AWS console, or `aws secretsmanager put-secret-value --secret-id emma-anthropic-agent/admin-api-key --secret-string file://<file with the key>`). The agent reads the secret at every run; nothing on the VM changes.
-4. Agent access key: store `AGENT_BUCKET_ACCESS_KEY_ID=<id>` and `AGENT_BUCKET_SECRET_ACCESS_KEY=<secret>` (one per line) in the secret `<NAME_PREFIX>/agent-bucket-key` the same way, then on the VM run `aws secretsmanager get-secret-value --region <region> --secret-id emma-anthropic-agent/agent-bucket-key --query SecretString --output text >/etc/emma-agent/bucket.env` and recreate the container.
+4. Agent access key: store `AGENT_BUCKET_ACCESS_KEY_ID=<id>` and `AGENT_BUCKET_SECRET_ACCESS_KEY=<secret>` (one per line) in the secret `<NAME_PREFIX>/agent-bucket-key` the same way. On the VM, fetch it into a root-only temporary file and replace `bucket.env` only when both entries are there; recreate the container only after `bucket.env replaced` is printed:
+
+```
+tmp="$(mktemp /etc/emma-agent/bucket.env.XXXXXX)"
+if aws secretsmanager get-secret-value --region <region> --secret-id emma-anthropic-agent/agent-bucket-key \
+    --query SecretString --output text >"$tmp" \
+  && grep -q '^AGENT_BUCKET_ACCESS_KEY_ID=.' "$tmp" && grep -q '^AGENT_BUCKET_SECRET_ACCESS_KEY=.' "$tmp"; then
+  mv "$tmp" /etc/emma-agent/bucket.env && echo "bucket.env replaced"
+else
+  rm -f "$tmp"
+  echo "bucket.env not changed: check the secret" >&2
+fi
+```
 
 ### Helm chart
 
@@ -104,7 +116,7 @@ helm install emma-anthropic-import-agent \
   --set agent.bucket.name=my-emma-agent-bucket
 ```
 
-The chart creates a `CronJob` that runs `run` once a day (`Etc/UTC`, no overlapping runs) and a `Job` (`<release>-first-run-<hash of its pod template>`, up to 2 retries, deleted `firstRun.ttlSecondsAfterFinished` seconds after it finishes, default 3600) that runs `run` once at install. A `helm upgrade` that changes the pods, such as a new version, `agent.runTime` or `podLabels`, creates a new first-run Job, which runs `run` once. The default daily minute, between 00:00 and 05:59 UTC, is derived from the endpoint URL, bucket and prefix; set `agent.runTime=HH:MM` to change it. `podLabels` and `podAnnotations` are added to every pod of the chart. Other key sources: `agent.key.source=aws-secrets-manager` or `azure-key-vault` with the values in [`values.yaml`](deploy/helm/emma-anthropic-import-agent/values.yaml) and the cloud's workload identity annotation on the service account. Azure Workload Identity also needs a pod label: `--set serviceAccount.annotations.azure\.workload\.identity/client-id=<client id> --set-string 'podLabels.azure\.workload\.identity/use=true'`, which renders `azure.workload.identity/use: "true"`. Proxy and CA bundle settings are values and unset by default. The pods run as user 10001 with a read-only root filesystem and no capabilities, and request 1 vCPU and 512 MiB. `imagePullPolicy` is `IfNotPresent`; the chart never pulls a newer image. A cluster admission policy that enforces the signature is optional and not part of the chart.
+The chart creates a `CronJob` that runs `run` once a day (`Etc/UTC`, no overlapping runs) and a `Job` (`<release>-first-run-<hash of its pod template>`, up to 2 retries) that runs `run` once at install. A `helm upgrade` that changes the pods, such as a new version, `agent.runTime` or `podLabels`, creates a new first-run Job, which runs `run` once, and Helm removes the old one; an upgrade that changes nothing in the pods keeps the finished Job and does not run it again. The default daily minute, between 00:00 and 05:59 UTC, is derived from the endpoint URL, bucket and prefix; set `agent.runTime=HH:MM` to change it. `podLabels` and `podAnnotations` are added to every pod of the chart. Other key sources: `agent.key.source=aws-secrets-manager` or `azure-key-vault` with the values in [`values.yaml`](deploy/helm/emma-anthropic-import-agent/values.yaml) and the cloud's workload identity annotation on the service account. Azure Workload Identity also needs a pod label: `--set serviceAccount.annotations.azure\.workload\.identity/client-id=<client id> --set-string 'podLabels.azure\.workload\.identity/use=true'`, which renders `azure.workload.identity/use: "true"`. Proxy and CA bundle settings are values and unset by default. The pods run as user 10001 with a read-only root filesystem and no capabilities, and request 1 vCPU and 512 MiB; `/tmp` is a writable `emptyDir` of at most `tmpSizeLimit` (default `1Gi`). `imagePullPolicy` is `IfNotPresent`; the chart never pulls a newer image. A cluster admission policy that enforces the signature is optional and not part of the chart.
 
 ### docker run
 
@@ -122,14 +134,16 @@ docker run -d --name emma-anthropic-import-agent --restart unless-stopped --env-
 There is no automatic update. To upgrade, read the changelog, pick the new version and its digests from the release notes, verify the signature and change the pinned version and digest of the deployment:
 
 1. AWS VM: recreate the container with the new image, see [Changing the AWS VM](#changing-the-aws-vm).
-2. Helm: `helm upgrade --reset-then-reuse-values emma-anthropic-import-agent oci://ghcr.io/emma-community/charts/emma-anthropic-import-agent@sha256:<chart digest>` with the chart digest of the new version (`--reuse-values` would keep the old image digest). The upgrade creates a new first-run Job, which runs `run` once.
+2. Helm: `helm upgrade --reset-then-reuse-values emma-anthropic-import-agent oci://ghcr.io/emma-community/charts/emma-anthropic-import-agent@sha256:<chart digest>` with the chart digest of the new version (`--reuse-values` would keep the old chart's image digest). `--reset-then-reuse-values` starts from the new chart's values and applies your own values again, including an `image.tag` or `image.digest` you set yourself, which would keep the old image: to drop them, upgrade with `--reset-values` and pass all your other values again. Run the command with `--dry-run` first and check that every `image:` line shows the new version and the image digest from the release notes. The upgrade creates a new first-run Job, which runs `run` once.
 3. `docker run`: remove the container and start it with the new version and digest.
 
 ## Re-fetch
 
 `refetch --from YYYY-MM-DD` is a one-off run that fetches every month from that date to yesterday again. Start it again if it was interrupted.
 
-1. AWS VM: connect to the VM with Session Manager (see [Changing the AWS VM](#changing-the-aws-vm)) and run the agent once with the VM's settings: `sudo docker run --rm --read-only --cap-drop ALL --security-opt no-new-privileges --env-file /etc/emma-agent/agent.env --env-file /etc/emma-agent/bucket.env ghcr.io/emma-community/emma-anthropic-import-agent:1.0.0@sha256:<digest> refetch --from 2026-01-01`.
+A re-fetch, the first-run Job of an upgrade and the daily run can overlap and write to the same bucket and prefix. Start a re-fetch or an upgrade only when no agent run is going on: for Helm, when `kubectl get jobs -l app.kubernetes.io/instance=emma-anthropic-import-agent` shows no Job still running, and not close to the daily run time; on the AWS VM and with `docker run`, stop the agent container first (`docker stop emma-anthropic-import-agent`) and start it again when the re-fetch has ended (`docker start emma-anthropic-import-agent`, which also runs the agent once). A stopped run leaves no partial file; the next run fetches what is missing.
+
+1. AWS VM: connect to the VM with Session Manager (see [Changing the AWS VM](#changing-the-aws-vm)) and run the agent once with the VM's settings: `sudo docker run --rm --read-only --tmpfs /tmp:rw,noexec,nosuid,size=512m --cap-drop ALL --security-opt no-new-privileges --env-file /etc/emma-agent/agent.env --env-file /etc/emma-agent/bucket.env ghcr.io/emma-community/emma-anthropic-import-agent:1.0.0@sha256:<digest> refetch --from 2026-01-01`.
 2. Helm: `helm upgrade --reuse-values emma-anthropic-import-agent oci://ghcr.io/emma-community/charts/emma-anthropic-import-agent@sha256:<chart digest> --set refetch.enabled=true --set refetch.from=2026-01-01` creates a one-off `Job`. Delete the Job when it is done and upgrade again with `--set refetch.enabled=false`.
 3. `docker run`: `docker run --rm --env-file agent.env ghcr.io/emma-community/emma-anthropic-import-agent:1.0.0@sha256:<digest> refetch --from 2026-01-01`.
 
@@ -169,7 +183,7 @@ All settings are environment variables, checked at start. An invalid value stops
 | `AGENT_BACKFILL_START_DATE` | yes | First day to import, `YYYY-MM-DD`, not after today (UTC). With today, the first run imports nothing and only checks the key and writes `status/agent.json`; the next day's run writes the first file. |
 | `AGENT_RUN_TIME` | no | Daily run time, `HH:MM` UTC. Default: a minute between 00:00 and 05:59 UTC derived from the endpoint URL, bucket and prefix, so it differs per installation and stays the same across restarts. |
 | `AGENT_CA_BUNDLE` | no | Path of a PEM file with the CA certificates to trust, used by the Anthropic, bucket and secret store connections (for a TLS-inspecting proxy). When unset, the default trust store is used; `SSL_CERT_FILE`, `REQUESTS_CA_BUNDLE` and `AWS_CA_BUNDLE` have no effect. |
-| `HTTPS_PROXY`, `HTTP_PROXY`, `NO_PROXY` | no | Proxy for all three connections (upper-case names only; `ALL_PROXY` and lower-case names are ignored). |
+| `HTTPS_PROXY`, `HTTP_PROXY`, `NO_PROXY` | no | Proxy for all three connections, including the STS calls of the AWS credential chain (upper-case names only; `ALL_PROXY` and lower-case names are ignored). Through a proxy the agent cannot see which address the bucket host resolves to, so the bucket address check below does not apply; the proxy is then responsible for not reaching private addresses. TLS is still verified end to end. |
 
 ## Network destinations
 
@@ -181,7 +195,7 @@ The agent connects only to:
 2. The secret store of the chosen key source: for `aws-secrets-manager`, `secretsmanager.<region>.amazonaws.com` and the AWS credential endpoints the SDK uses (`sts.<region>.amazonaws.com`, the instance metadata service `169.254.169.254`); for `azure-key-vault`, the vault host and `login.microsoftonline.com`. The `env` and `file` sources need none.
 3. The bucket endpoint.
 
-The agent sends no telemetry, makes no update check and never calls emma. The host of the bucket endpoint is resolved once at start with the system DNS resolver for the endpoint check. The deployment artifacts in this repository add no destination to the agent.
+The agent sends no telemetry, makes no update check and never calls emma. The bucket endpoint must not resolve to a private, loopback or link-local address: the host is checked at start, and the address of every new connection to the bucket (the bucket host itself in virtual-hosted style) is checked before anything is sent, so a DNS answer that changes while `serve` runs is caught; such a run fails with `BUCKET_WRITE_FAILED`. The deployment artifacts in this repository add no destination to the agent.
 
 ### Install-time traffic
 
@@ -195,7 +209,7 @@ The host that installs the agent, not the running agent, also connects to:
 
 1. CPU: 1 vCPU.
 2. Memory: 512 MiB. A run holds the responses of one period in memory before it writes the file.
-3. Disk: no persistent disk. The only file the agent writes locally is the key file created by `set-key`.
+3. Disk: no persistent disk. The agent writes locally the key file created by `set-key` and, for a console file larger than 16 MiB, a temporary file in `/tmp` (or `TMPDIR`) that it deletes after the upload. With a read-only root filesystem, `/tmp` needs a writable mount: the Helm chart mounts an `emptyDir`, the AWS VM a `tmpfs` of 512 MiB; for a `docker run` with `--read-only`, add `--tmpfs /tmp:rw,noexec,nosuid,size=512m`.
 4. Network: outbound HTTPS (port 443) to the destinations above. No inbound connection.
 5. Runtime: the container image (Python 3.14 on Alpine, runs as a non-root user), or Python 3.14 with `pip install .`.
 

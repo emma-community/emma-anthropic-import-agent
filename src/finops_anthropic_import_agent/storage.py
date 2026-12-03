@@ -6,12 +6,13 @@ import socket
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Any
+from typing import IO, Any, cast
 from urllib.parse import urlsplit
 
 import boto3
+from botocore.awsrequest import AWSHTTPSConnection, AWSHTTPSConnectionPool
 from botocore.config import Config as BotoConfig
-from botocore.exceptions import BotoCoreError, ClientError
+from botocore.exceptions import BotoCoreError, ClientError, HTTPClientError
 
 from finops_anthropic_import_agent.errors import BucketError, ConfigError
 
@@ -59,12 +60,51 @@ def validate_endpoint(url: str, resolver: Resolver | None = None) -> None:
     except OSError as exc:
         raise ConfigError(f"bucket endpoint host {host} does not resolve: {exc}") from exc
     for address in addresses:
-        ip = ipaddress.ip_address(address.split("%")[0])
-        mapped = ip.ipv4_mapped if isinstance(ip, ipaddress.IPv6Address) else None
-        if mapped is not None:
-            ip = mapped
-        if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_unspecified:
-            raise ConfigError(f"bucket endpoint host {host} resolves to a private, loopback or link-local address")
+        require_public_address(host, address)
+
+
+def require_public_address(host: str, address: str) -> None:
+    """Reject a bucket host address that is private, loopback, link-local or unspecified."""
+    ip = ipaddress.ip_address(address.split("%")[0])
+    mapped = ip.ipv4_mapped if isinstance(ip, ipaddress.IPv6Address) else None
+    if mapped is not None:
+        ip = mapped
+    if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_unspecified:
+        raise ConfigError(f"bucket endpoint host {host} resolves to a private, loopback or link-local address")
+
+
+class _PublicHTTPSConnection(AWSHTTPSConnection):
+    """A bucket connection that is closed, before anything is sent, when its peer address is not public.
+
+    Checked on every new connection, so the bucket host in virtual-hosted style and a DNS answer that changes while
+    `serve` runs are covered. Through a proxy the peer is the proxy, which resolves the bucket host itself.
+    """
+
+    def _new_conn(self) -> socket.socket:
+        sock: socket.socket = super()._new_conn()
+        if self._tunnel_host is None:
+            try:
+                require_public_address(str(self.host), str(sock.getpeername()[0]))
+            except ConfigError:
+                sock.close()
+                raise
+        return sock
+
+
+class _PublicHTTPSConnectionPool(AWSHTTPSConnectionPool):
+    ConnectionCls = _PublicHTTPSConnection
+
+
+def _bucket_error(action: str, exc: BotoCoreError | ClientError) -> BucketError:
+    cause = exc.kwargs.get("error") if isinstance(exc, HTTPClientError) else None
+    if isinstance(cause, ConfigError):
+        return BucketError(f"{action} failed: {cause}")
+    return BucketError(f"{action} failed: {type(exc).__name__}")
+
+
+def partition_of(path: str) -> str:
+    """The `console/raw/<YYYY-MM>/` folder of a console file path."""
+    return path[: len(CONSOLE_PREFIX) + len("YYYY-MM/")]
 
 
 class Storage:
@@ -75,6 +115,7 @@ class Storage:
         proxy: str | None = None,
         ca_bundle: str | None = None,
         validator: EndpointValidator = validate_endpoint,
+        check_connections: bool = True,
     ) -> None:
         validator(settings.endpoint_url)
         self._settings = settings
@@ -95,13 +136,20 @@ class Storage:
             config=config,
             verify=ca_bundle or True,
         )
+        if check_connections:
+            # botocore has no public setting for the connection class; its HTTP session keeps the pool classes here.
+            http_session = cast(Any, self.client)._endpoint.http_session
+            http_session._pool_classes_by_scheme["https"] = _PublicHTTPSConnectionPool
 
     def _key(self, path: str) -> str:
         return join_key(self._settings.prefix, path)
 
-    def list_console(self) -> list[StoredObject]:
-        """List the objects under console/; paths are relative to the path prefix."""
-        root = self._key("console/")
+    def list_console(self, partition: str = CONSOLE_PREFIX) -> list[StoredObject]:
+        """List the objects under console/raw/, or under one `console/raw/<YYYY-MM>/` partition; paths are relative
+        to the path prefix."""
+        if not partition.startswith(CONSOLE_PREFIX):
+            raise ValueError(f"the agent lists only {CONSOLE_PREFIX}")
+        root = self._key(partition)
         base = self._settings.prefix.strip("/")
         found: list[StoredObject] = []
         token: str | None = None
@@ -120,7 +168,7 @@ class Storage:
                     return found
                 token = page["NextContinuationToken"]
         except (BotoCoreError, ClientError) as exc:
-            raise BucketError(f"list of console/ failed: {type(exc).__name__}") from exc
+            raise _bucket_error(f"list of {partition}", exc) from exc
 
     def get(self, path: str) -> bytes:
         if not path.startswith(CONSOLE_PREFIX):
@@ -128,10 +176,11 @@ class Storage:
         try:
             body: bytes = self.client.get_object(Bucket=self._settings.bucket, Key=self._key(path))["Body"].read()
         except (BotoCoreError, ClientError) as exc:
-            raise BucketError(f"read of {path} failed: {type(exc).__name__}") from exc
+            raise _bucket_error(f"read of {path}", exc) from exc
         return body
 
-    def put(self, path: str, body: bytes) -> None:
+    def put(self, path: str, body: bytes | IO[bytes]) -> None:
+        """One PutObject; a file body is read from its current position."""
         if path != STATUS_PATH and not _CONSOLE_OBJECT.match(path):
             raise ValueError(f"the agent writes only {CONSOLE_PREFIX}<YYYY-MM>/ files and {STATUS_PATH}")
         try:
@@ -139,4 +188,4 @@ class Storage:
                 Bucket=self._settings.bucket, Key=self._key(path), Body=body, ContentType="application/json"
             )
         except (BotoCoreError, ClientError) as exc:
-            raise BucketError(f"write of {path} failed: {type(exc).__name__}") from exc
+            raise _bucket_error(f"write of {path}", exc) from exc

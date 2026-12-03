@@ -347,3 +347,23 @@ def test_req_2162_26_retry_after_values(clock: FakeClock, header: str, wait: flo
 
     make(FakeAnthropic({ME: respond}), clock).fetch(ME, START, END)
     assert clock.sleeps == [wait]
+
+
+@pytest.mark.parametrize("body", [b"<html>not json</html>", b"[1, 2]", b"[" * 200000, b'{"a":' * 200000])
+def test_req_2162_22_unreadable_body_retried_then_unavailable(clock: FakeClock, body: bytes) -> None:
+    fake = FakeAnthropic({ME: lambda request, index: httpx.Response(200, content=body)})
+    with pytest.raises(RunError) as error:
+        make(fake, clock).fetch(ME, START, END)
+    assert error.value.code == "ANTHROPIC_UNAVAILABLE"
+    assert error.value.status is None
+    assert error.value.message == "GET /v1/organizations/me returned a body that is not a JSON object"
+    assert len(fake.requests) == 4
+    assert clock.sleeps == [60.0, 60.0, 60.0]
+
+
+def test_req_2162_22_unreadable_body_recovers(clock: FakeClock) -> None:
+    def respond(request: httpx.Request, index: int) -> httpx.Response:
+        return httpx.Response(200, content=b"oops") if index == 0 else httpx.Response(200, json={"id": "org-1"})
+
+    assert make(FakeAnthropic({ME: respond}), clock).fetch(ME, START, END).pages == [{"id": "org-1"}]
+    assert clock.sleeps == [60.0]

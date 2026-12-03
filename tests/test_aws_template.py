@@ -1,5 +1,6 @@
 """REQ-2162-09, -12, -13: the AWS template, run against a fake `aws` CLI in a pinned bash container."""
 
+import base64
 import json
 import re
 import shlex
@@ -52,6 +53,7 @@ class ScriptRun:
     calls: list[Call]
     secret_files: list[dict[str, str]]
     temp_files_left: str
+    injected: str = ""
 
     def find(self, command: str) -> list[Call]:
         return [call for call in self.calls if call.command == command]
@@ -86,6 +88,7 @@ export PATH=/fakebin:$PATH FAKE_AWS_LOG=/work/calls.log FAKE_SECRET_LOG=/work/se
 printf '%s' {shlex.quote(stdin)} | bash /work/install.sh > /work/stdout.txt 2> /work/stderr.txt
 echo "exit=$?"
 echo "left=$(for f in $(cut -f1 /work/secrets.log); do test -e "$f" && echo "$f"; done)"
+echo "injected=$(ls /tmp/injected* 2>/dev/null | tr '\\n' ' ')"
 """
     files: dict[str, Path | bytes] = {**_fakes(), "/work/install.sh": SCRIPT, "/work/driver.sh": driver.encode()}
     result = run_tool(
@@ -103,6 +106,7 @@ echo "left=$(for f in $(cut -f1 /work/secrets.log); do test -e "$f" && echo "$f"
     header = result.stdout.split("==stdout")[0]
     exit_code = int(re.search(r"exit=(\d+)", header).group(1))  # type: ignore[union-attr]
     left = re.search(r"left=(.*)", header)
+    injected = re.search(r"injected=(.*)", header)
     secrets = [
         dict(zip(("path", "mode", "content"), line.split("\t", 2), strict=False))
         for line in sections.get("secrets", "").splitlines()
@@ -113,6 +117,7 @@ echo "left=$(for f in $(cut -f1 /work/secrets.log); do test -e "$f" && echo "$f"
         _parse_log(sections.get("calls", "")),
         secrets,
         left.group(1).strip() if left else "",
+        injected.group(1).strip() if injected else "missing",
     )
 
 
@@ -316,6 +321,9 @@ mkdir -p /usr/local/bin && cp /fakebin/cosign /usr/local/bin/cosign
 bash /work/user-data.sh > /work/stdout.txt 2> /work/stderr.txt
 echo "exit=$?"
 echo "env=$(stat -c '%a %U' /etc/emma-agent/bucket.env 2>/dev/null)"
+echo "agentenv=$(base64 /etc/emma-agent/agent.env 2>/dev/null | tr -d '\n')"
+echo "agentenvmode=$(stat -c '%a %U' /etc/emma-agent/agent.env 2>/dev/null)"
+echo "injected=$(ls /tmp/injected* 2>/dev/null)"
 cat /work/calls.log
 """
     files: dict[str, Path | bytes] = {
@@ -437,7 +445,9 @@ def test_req_2162_24_vm_container_hardened(user_data: str) -> None:
     assert "--read-only" in options
     assert options[options.index("--cap-drop") + 1] == "ALL"
     assert options[options.index("--security-opt") + 1] == "no-new-privileges"
-    for forbidden in ("--privileged", "--cap-add", "-v", "--volume", "--mount", "--tmpfs", "--user"):
+    assert options[options.index("--tmpfs") + 1] == "/tmp:rw,noexec,nosuid,size=512m"
+    assert options.count("--tmpfs") == 1
+    for forbidden in ("--privileged", "--cap-add", "-v", "--volume", "--mount", "--user"):
         assert forbidden not in options, forbidden
     assert run.endswith(f"emma-anthropic-import-agent:1.0.0@{DIGEST} serve")
 
@@ -534,7 +544,7 @@ def test_req_2162_23_enable_ssm_only_true_or_false(docker_daemon: None, value: s
         assert run.find("iam attach-role-policy") == []
         return
     assert run.result.exit_code != 0
-    assert f"ENABLE_SSM must be true or false, not {value}" in run.result.stderr
+    assert f"ENABLE_SSM must be true or false, not '{value}'" in run.result.stderr
     assert run.calls == []
 
 
@@ -551,3 +561,187 @@ def test_req_2162_25_cosign_checksum_of_the_downloaded_architecture(user_data: s
     failed, failed_calls, _ = _user_data_run(user_data, 0, downloaded_sha256=swapped, machine=machine)
     assert failed.exit_code != 0
     assert not [c for c in failed_calls if c.startswith(("cosign ", "docker run"))]
+
+
+def _agent_env(result: ToolResult) -> bytes:
+    found = re.search(r"^agentenv=(.*)$", result.stdout, re.MULTILINE)
+    assert found, result.stdout
+    return base64.b64decode(found.group(1))
+
+
+def _expected_agent_env(
+    prefix: str, endpoint: str = "https://s3.eu-central-1.amazonaws.com", bucket: str = "emma-agent-bucket"
+) -> bytes:
+    lines = [
+        "AGENT_KEY_SOURCE=aws-secrets-manager",
+        "AGENT_KEY_AWS_SECRET_ID=emma-anthropic-agent/admin-api-key",
+        "AGENT_KEY_AWS_REGION=eu-central-1",
+        f"AGENT_BUCKET_ENDPOINT_URL={endpoint}",
+        "AGENT_BUCKET_REGION=eu-central-1",
+        f"AGENT_BUCKET_NAME={bucket}",
+        f"AGENT_BUCKET_PREFIX={prefix}",
+        "AGENT_BACKFILL_START_DATE=2026-01-01",
+    ]
+    return "".join(f"{line}\n" for line in lines).encode()
+
+
+@pytest.mark.integration
+def test_req_2162_25_agent_env_written_from_encoded_content(user_data: str) -> None:
+    result, _, _ = _user_data_run(user_data, 0)
+    assert _agent_env(result) == _expected_agent_env("emma/prod")
+    assert "agentenvmode=600 root" in result.stdout
+    assert "AGENT_BUCKET_PREFIX" not in user_data
+    assert "<<'ENVFILE'" not in user_data
+
+
+def _docker_env_file(content: bytes) -> dict[str, str]:
+    """Variables as `docker run --env-file` reads them: one per line, split at the first `=`."""
+    variables: dict[str, str] = {}
+    for line in content.decode().splitlines():
+        if line.strip() and not line.lstrip().startswith("#"):
+            name, _, value = line.lstrip().partition("=")
+            assert name not in variables, name
+            variables[name] = value
+    return variables
+
+
+@pytest.mark.integration
+def test_req_2162_25_free_text_reaches_agent_env_byte_for_byte(docker_daemon: None) -> None:
+    prefix = "team a $(touch /tmp/injected-prefix) `touch /tmp/injected-tick` 'q' \"d\" x\\y #note AGENT_KEY_SOURCE=env"
+    endpoint = "https://s3.example.com/$(touch /tmp/injected-endpoint)?a=b&AGENT_BUCKET_NAME=other #x"
+    run = _run_script(
+        f"{ADMIN_KEY}\nAKIAHANDMADE\nhandmade-secret\n",
+        {
+            **BASE_ENV,
+            "SKIP_BUCKET_SETUP": "true",
+            "AGENT_BUCKET_PREFIX": f"/{prefix}/",
+            "BUCKET_ENDPOINT_URL": endpoint,
+        },
+    )
+    assert run.result.exit_code == 0, run.result.stderr
+    assert run.temp_files_left == ""
+    assert run.injected == ""
+    result, calls, _ = _user_data_run(run.find("ec2 run-instances")[0].option("--user-data"), 0)
+    assert result.exit_code == 0, result.stderr
+    content = _agent_env(result)
+    assert content == _expected_agent_env(prefix, endpoint)
+    assert re.search(r"^injected=$", result.stdout, re.MULTILINE), result.stdout
+    assert [c for c in calls if c.startswith("docker run")]
+    variables = _docker_env_file(content)
+    assert variables["AGENT_KEY_SOURCE"] == "aws-secrets-manager"
+    assert variables["AGENT_BUCKET_NAME"] == "emma-agent-bucket"
+    assert variables["AGENT_BUCKET_PREFIX"] == prefix
+    assert variables["AGENT_BUCKET_ENDPOINT_URL"] == endpoint
+    assert len(variables) == 8
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("name", ["AGENT_BUCKET_PREFIX", "BUCKET_ENDPOINT_URL"])
+@pytest.mark.parametrize("line_break", ["\n", "\r", "\r\n"])
+def test_req_2162_25_line_break_in_free_text_exits_before_any_call(
+    docker_daemon: None, name: str, line_break: str
+) -> None:
+    value = f"https://s3.example.com/a{line_break}AGENT_KEY_SOURCE=env"
+    run = _run_script(f"{ADMIN_KEY}\n", {**BASE_ENV, name: value})
+    assert run.result.exit_code != 0
+    assert (
+        f"{name} must be one line: it may not contain a line break (Docker --env-file holds one line per variable)"
+        in run.result.stderr
+    )
+    assert run.calls == []
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    "bucket", ["Existing_Bucket", "ab", "xn--bucket", "bucket-s3alias", "a" * 70, "bucket..name", "my=bucket"]
+)
+def test_req_2162_25_existing_bucket_skips_aws_naming_rules(docker_daemon: None, bucket: str) -> None:
+    run = _run_script(
+        f"{ADMIN_KEY}\nAKIAHANDMADE\nhandmade-secret\n",
+        {**BASE_ENV, "SKIP_BUCKET_SETUP": "true", "BUCKET_NAME": bucket},
+    )
+    assert run.result.exit_code == 0, run.result.stderr
+    assert f"Bucket name: {bucket}\n" in run.result.stdout
+    result, _, _ = _user_data_run(run.find("ec2 run-instances")[0].option("--user-data"), 0)
+    assert _agent_env(result) == _expected_agent_env("", "https://s3.eu-central-1.amazonaws.com", bucket)
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("bucket", ["", "my bucket", "my\tbucket", "my\nbucket", "bucket\r"])
+def test_req_2162_25_existing_bucket_name_needs_one_word(docker_daemon: None, bucket: str) -> None:
+    run = _run_script(f"{ADMIN_KEY}\n", {**BASE_ENV, "SKIP_BUCKET_SETUP": "true", "BUCKET_NAME": bucket})
+    assert run.result.exit_code != 0
+    message = "set BUCKET_NAME" if bucket == "" else "BUCKET_NAME must be a bucket name without spaces or line breaks"
+    assert message in run.result.stderr
+    assert run.calls == []
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("bucket", ["Existing_Bucket", "xn--bucket", "bucket-s3alias", "a" * 70])
+def test_req_2162_25_created_bucket_keeps_aws_naming_rules(docker_daemon: None, bucket: str) -> None:
+    run = _run_script(f"{ADMIN_KEY}\n", {**BASE_ENV, "BUCKET_NAME": bucket})
+    assert run.result.exit_code != 0
+    assert "BUCKET_NAME" in run.result.stderr
+    assert run.calls == []
+
+
+@pytest.mark.integration
+def test_req_2162_25_prefix_is_literal_in_policies(docker_daemon: None) -> None:
+    run = _run_script(f"{ADMIN_KEY}\n", {**BASE_ENV, "AGENT_BUCKET_PREFIX": 'a*b?c"d$e\\f'})
+    assert run.result.exit_code == 0, run.result.stderr
+    literal = 'a${*}b${?}c"d${$}e\\f/'
+    bucket = "arn:aws:s3:::emma-agent-bucket"
+    agent = run.policy("iam put-user-policy", "--user-name", "-agent")
+    assert agent["Statement"][0]["Resource"] == bucket
+    assert agent["Statement"][0]["Condition"] == {"StringLike": {"s3:prefix": [f"{literal}console/*"]}}
+    assert agent["Statement"][1]["Resource"] == f"{bucket}/{literal}console/*"
+    assert agent["Statement"][2]["Resource"] == f"{bucket}/{literal}status/agent.json"
+    emma = run.policy("iam put-user-policy", "--user-name", "-emma-read")
+    assert emma["Statement"][0]["Condition"] == {
+        "StringLike": {"s3:prefix": [f"{literal}console/*", f"{literal}status/*"]}
+    }
+    assert emma["Statement"][1]["Resource"] == [
+        f"{bucket}/{literal}console/raw/*",
+        f"{bucket}/{literal}status/agent.json",
+    ]
+    assert 'Path prefix: a*b?c"d$e\\f\n' in run.result.stdout
+
+
+@pytest.mark.integration
+def test_req_2162_25_vpc_without_subnet_fails_before_any_call(docker_daemon: None) -> None:
+    run = _run_script(f"{ADMIN_KEY}\n", {**BASE_ENV, "VPC_ID": "vpc-456"})
+    assert run.result.exit_code != 0
+    assert "VPC_ID needs SUBNET_ID: set SUBNET_ID to a subnet of vpc-456 for the VM" in run.result.stderr
+    assert run.calls == []
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    ("name", "value", "message"),
+    [
+        ("AWS_REGION", "eu central 1", "AWS_REGION must be an AWS region"),
+        ("AWS_REGION", "eu-central-1;id", "AWS_REGION must be an AWS region"),
+        ("AGENT_BACKFILL_START_DATE", "2026-13-01", "AGENT_BACKFILL_START_DATE must be a date YYYY-MM-DD"),
+        ("AGENT_BACKFILL_START_DATE", "2026-01-01\n", "AGENT_BACKFILL_START_DATE must be a date YYYY-MM-DD"),
+        ("BUCKET_NAME", "Emma_Bucket", "BUCKET_NAME must be an S3 bucket name"),
+        ("BUCKET_NAME", "ab", "BUCKET_NAME must be an S3 bucket name"),
+        ("BUCKET_NAME", "emma..bucket", "BUCKET_NAME must not contain '..' or look like an IP address"),
+        ("BUCKET_NAME", "192.168.1.1", "BUCKET_NAME must not contain '..' or look like an IP address"),
+        ("BUCKET_NAME", "xn--emma", "BUCKET_NAME uses a prefix or suffix that S3 reserves"),
+        ("INSTANCE_TYPE", "t3.micro $(id)", "INSTANCE_TYPE must be an EC2 instance type"),
+        ("NAME_PREFIX", "emma/agent", "NAME_PREFIX must be 1-54 characters"),
+        ("NAME_PREFIX", "e" * 55, "NAME_PREFIX must be 1-54 characters"),
+        ("AGENT_IMAGE_DIGEST", "sha256:" + "G" * 64, "AGENT_IMAGE_DIGEST must be sha256:<64 hex characters>"),
+        ("BUCKET_ENDPOINT_URL", "http://s3.example.com", "BUCKET_ENDPOINT_URL must be an https:// URL"),
+        ("SKIP_BUCKET_SETUP", "yes", "SKIP_BUCKET_SETUP must be true or false"),
+        ("SUBNET_ID", "subnet-xyz", "SUBNET_ID must be a subnet id"),
+        ("VPC_ID", "default", "VPC_ID must be a VPC id"),
+    ],
+)
+def test_req_2162_25_invalid_structured_value_exits_before_any_call(
+    docker_daemon: None, name: str, value: str, message: str
+) -> None:
+    run = _run_script(f"{ADMIN_KEY}\n", {**BASE_ENV, "SUBNET_ID": "subnet-789", name: value})
+    assert run.result.exit_code != 0
+    assert message in run.result.stderr
+    assert run.calls == []

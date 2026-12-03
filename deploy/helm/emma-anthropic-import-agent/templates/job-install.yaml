@@ -10,7 +10,6 @@ metadata:
     {{- include "agent.labels" . | nindent 4 }}
 spec:
   backoffLimit: 2
-  ttlSecondsAfterFinished: {{ int .Values.firstRun.ttlSecondsAfterFinished }}
   template:
     metadata:
       {{- $podMetadata | nindent 6 }}

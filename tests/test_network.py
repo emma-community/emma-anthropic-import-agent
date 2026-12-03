@@ -24,7 +24,7 @@ from moto import mock_aws
 from finops_anthropic_import_agent import anthropic, config, secrets, storage
 from finops_anthropic_import_agent.anthropic import ME, AnthropicClient
 from finops_anthropic_import_agent.config import load_config, proxy_for
-from finops_anthropic_import_agent.errors import ConfigError, RunError
+from finops_anthropic_import_agent.errors import BucketError, ConfigError, RunError
 from finops_anthropic_import_agent.masking import SecretValue
 from finops_anthropic_import_agent.run import run_once
 from finops_anthropic_import_agent.secrets import KeySource, read_key
@@ -319,10 +319,12 @@ def reach_with_every_client(tls: TlsServer, ca_bundle: str | None, monkeypatch: 
     with pytest.raises(RunError):
         client.fetch(ME, DAY, DAY)
     bucket = BucketSettings(tls.url, BUCKET, "AKIATESTTESTTEST", "bucket-secret-value")
-    remote = Storage(bucket, ca_bundle=ca_bundle, validator=lambda url: None)
+    remote = Storage(bucket, ca_bundle=ca_bundle, validator=lambda url: None, check_connections=False)
     with pytest.raises(RunError):
         remote.list_console()
     monkeypatch.setenv("AWS_ENDPOINT_URL_SECRETS_MANAGER", tls.url)
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "AKIATESTTESTTEST")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "aws-secret-value")
     aws = KeySource("aws-secrets-manager", aws_secret_id="anthropic/admin", aws_region="us-east-1")
     assert read_key(aws, env={}, proxy_for=lambda url: None, ca_bundle=ca_bundle) is None
     azure_source = KeySource("azure-key-vault", azure_vault_url=tls.url, azure_secret_name="admin-key")
@@ -373,10 +375,10 @@ def test_req_2032_14_ca_bundle_must_be_a_readable_file(tmp_path: Path) -> None:
 @pytest.mark.parametrize("source", ["env", "file", "aws-secrets-manager"])
 def test_req_2032_14_destinations(source: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     hosts: list[str] = []
-    real = boto3.client
+    real = boto3.session.Session.client
 
-    def traced(*args: Any, **kwargs: Any) -> Any:
-        client = real(*args, **kwargs)
+    def traced(self: Any, *args: Any, **kwargs: Any) -> Any:
+        client = real(self, *args, **kwargs)
         client.meta.events.register_first(
             "before-send.*.*", lambda request, **kw: hosts.append(urlsplit(request.url).hostname or "")
         )
@@ -395,7 +397,7 @@ def test_req_2032_14_destinations(source: str, tmp_path: Path, monkeypatch: pyte
     with mock_aws():
         boto3.client("s3", region_name="us-east-1").create_bucket(Bucket=BUCKET)
         boto3.client("secretsmanager", region_name="us-east-1").create_secret(Name="anthropic/admin", SecretString=KEY)
-        monkeypatch.setattr(boto3, "client", traced)
+        monkeypatch.setattr(boto3.session.Session, "client", traced)
         agent_config = load_config(env, TODAY, resolver=public_resolver)
         fake = FakeAnthropic()
         clock = FakeClock()
@@ -425,7 +427,7 @@ def test_req_2032_14_no_telemetry_dependencies_and_no_emma_host() -> None:
         text = path.read_text()
         assert not re.search(r"\bemma\.ms\b|\bemma\.cloud\b|\bemma-cloud\b", text), path
         for url in re.findall(r"https?://([A-Za-z0-9.\-{}]+)", text):
-            assert url in allowed or url.startswith(("secretsmanager.", "{")), (path, url)
+            assert url in allowed or url.startswith(("secretsmanager.", "sts.", "{")), (path, url)
         assert not re.search(r"^\s*(import|from)\s+(opentelemetry|sentry_sdk|datadog|ddtrace|posthog)", text, re.M)
 
 
@@ -439,3 +441,95 @@ def test_req_2032_14_no_self_update_code() -> None:
     assert json.loads("{}") == {}
     assert config.HTTPS_PROXY == "HTTPS_PROXY"
     assert storage.DEFAULT_REGION == "us-east-1"
+
+
+def _bucket_at(url: str, virtual: bool = False) -> BucketSettings:
+    return BucketSettings(url, BUCKET, "AKIATESTTESTTEST", "bucket-secret-value", virtual_hosted=virtual)
+
+
+def test_req_2032_12_connection_to_a_private_address_is_refused(
+    tls: TlsServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("AWS_MAX_ATTEMPTS", "1")
+    remote = Storage(_bucket_at(tls.url), ca_bundle=str(tls.ca_path), validator=lambda url: None)
+    with pytest.raises(BucketError) as error:
+        remote.list_console()
+    assert error.value.message == (
+        "list of console/raw/ failed: bucket endpoint host localhost resolves to a private, loopback or "
+        "link-local address"
+    )
+    assert error.value.code == "BUCKET_WRITE_FAILED"
+    assert tls.ok == 0
+
+
+def test_req_2032_12_virtual_hosted_host_is_the_one_checked(tls: TlsServer, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("AWS_MAX_ATTEMPTS", "1")
+    real = socket.getaddrinfo
+    asked: list[str] = []
+
+    def resolve(host: Any, *args: Any, **kwargs: Any) -> Any:
+        asked.append(str(host))
+        return real("127.0.0.1" if str(host).endswith("bucket-host.test") else host, *args, **kwargs)
+
+    monkeypatch.setattr(socket, "getaddrinfo", resolve)
+    port = tls.url.rsplit(":", 1)[1]
+    remote = Storage(_bucket_at(f"https://bucket-host.test:{port}", virtual=True), validator=lambda url: None)
+    with pytest.raises(BucketError) as error:
+        remote.put("status/agent.json", b"{}")
+    assert error.value.message == (
+        f"write of status/agent.json failed: bucket endpoint host {BUCKET}.bucket-host.test resolves to a private, "
+        "loopback or link-local address"
+    )
+    assert f"{BUCKET}.bucket-host.test" in asked
+    assert tls.ok == 0
+
+
+def test_req_2032_12_every_new_connection_is_checked(tls: TlsServer, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("AWS_MAX_ATTEMPTS", "1")
+    checked: list[tuple[str, str]] = []
+    real_check = storage.require_public_address
+
+    def dns_changes_after_the_first_connection(host: str, address: str) -> None:
+        checked.append((host, address))
+        if len(checked) > 1:
+            real_check(host, address)
+
+    monkeypatch.setattr(storage, "require_public_address", dns_changes_after_the_first_connection)
+    remote = Storage(_bucket_at(tls.url), ca_bundle=str(tls.ca_path), validator=lambda url: None)
+    with pytest.raises(BucketError) as first:
+        remote.list_console()
+    assert first.value.message == "list of console/raw/ failed: ClientError"
+    with pytest.raises(BucketError) as second:
+        remote.list_console()
+    assert "resolves to a private, loopback or link-local address" in second.value.message
+    assert checked == [("localhost", "127.0.0.1"), ("localhost", "127.0.0.1")]
+    assert tls.ok == 1
+
+
+def test_req_2032_12_through_a_proxy_the_proxy_reaches_the_bucket(
+    tls: TlsServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tests.test_aws_credentials import ConnectProxy
+
+    monkeypatch.setenv("AWS_MAX_ATTEMPTS", "1")
+    proxy = ConnectProxy()
+    try:
+        remote = Storage(_bucket_at(tls.url), proxy=proxy.url, ca_bundle=str(tls.ca_path), validator=lambda url: None)
+        with pytest.raises(BucketError) as error:
+            remote.list_console()
+    finally:
+        proxy.close()
+    assert error.value.message == "list of console/raw/ failed: ClientError"
+    assert proxy.targets == [f"localhost:{tls.port}"]
+    assert tls.ok == 1
+
+
+def test_req_2032_12_the_https_connections_are_checked() -> None:
+    remote = Storage(_bucket_at("https://s3.us-east-1.amazonaws.com"), validator=lambda url: None)
+    pools = remote.client._endpoint.http_session._pool_classes_by_scheme  # type: ignore[attr-defined]  # noqa: SLF001
+    assert pools["https"].ConnectionCls.__name__ == "_PublicHTTPSConnection"
+    unchecked = Storage(
+        _bucket_at("https://s3.us-east-1.amazonaws.com"), validator=lambda url: None, check_connections=False
+    )
+    pools = unchecked.client._endpoint.http_session._pool_classes_by_scheme  # type: ignore[attr-defined]  # noqa: SLF001
+    assert pools["https"].ConnectionCls.__name__ == "AWSHTTPSConnection"

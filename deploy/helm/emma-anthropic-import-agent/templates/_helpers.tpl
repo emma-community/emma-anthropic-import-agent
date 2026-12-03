@@ -4,22 +4,24 @@
 
 {{- define "agent.labels" -}}
 app.kubernetes.io/name: emma-anthropic-import-agent
-app.kubernetes.io/instance: {{ .Release.Name }}
+app.kubernetes.io/instance: {{ .Release.Name | quote }}
 app.kubernetes.io/version: {{ .Chart.AppVersion | quote }}
-app.kubernetes.io/managed-by: {{ .Release.Service }}
-helm.sh/chart: {{ printf "%s-%s" .Chart.Name .Chart.Version }}
+app.kubernetes.io/managed-by: {{ .Release.Service | quote }}
+helm.sh/chart: {{ printf "%s-%s" .Chart.Name .Chart.Version | quote }}
 {{- end -}}
 
-{{/* Pod template metadata: the chart labels plus podLabels, and podAnnotations. */}}
+{{/* Pod template metadata: podLabels merged under the chart labels (a chart label wins), and podAnnotations. Every value is a quoted string. */}}
 {{- define "agent.podMetadata" -}}
+{{- $labels := merge (fromYaml (include "agent.labels" .)) (.Values.podLabels | default dict) -}}
 labels:
-  {{- include "agent.labels" . | nindent 2 }}
-  {{- with .Values.podLabels }}
-  {{- toYaml . | nindent 2 }}
+  {{- range $name, $value := $labels }}
+  {{ $name | quote }}: {{ $value | toString | quote }}
   {{- end }}
 {{- with .Values.podAnnotations }}
 annotations:
-  {{- toYaml . | nindent 2 }}
+  {{- range $name, $value := . }}
+  {{ $name | quote }}: {{ $value | toString | quote }}
+  {{- end }}
 {{- end }}
 {{- end -}}
 
@@ -156,14 +158,19 @@ containers:
         drop: ["ALL"]
     resources:
       {{- toYaml $root.Values.resources | nindent 6 }}
-    {{- with $root.Values.extraVolumeMounts }}
     volumeMounts:
+      - name: tmp
+        mountPath: /tmp
+      {{- with $root.Values.extraVolumeMounts }}
       {{- toYaml . | nindent 6 }}
-    {{- end }}
-{{- with $root.Values.extraVolumes }}
+      {{- end }}
 volumes:
+  - name: tmp
+    emptyDir:
+      sizeLimit: {{ $root.Values.tmpSizeLimit | quote }}
+  {{- with $root.Values.extraVolumes }}
   {{- toYaml . | nindent 2 }}
-{{- end }}
+  {{- end }}
 {{- with $root.Values.nodeSelector }}
 nodeSelector:
   {{- toYaml . | nindent 2 }}

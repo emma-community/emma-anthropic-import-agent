@@ -2,7 +2,7 @@
 
 import json
 from datetime import UTC, datetime
-from typing import Any
+from typing import IO, Any
 
 from finops_anthropic_import_agent import __version__
 from finops_anthropic_import_agent.anthropic import ENDPOINTS, Fetched
@@ -26,7 +26,11 @@ def console_path(period: Period, fetched_at: datetime) -> str:
 
 
 def build_envelope(
-    period: Period, organization_id: str, fetched_at: datetime, requests: dict[str, Fetched]
+    period: Period,
+    organization_id: str,
+    fetched_at: datetime,
+    requests: dict[str, Fetched],
+    endpoints: tuple[str, ...] = ENDPOINTS,
 ) -> dict[str, Any]:
     return {
         "contractVersion": CONTRACT_VERSION,
@@ -38,9 +42,53 @@ def build_envelope(
         "backfillComplete": period.backfill_complete,
         "requests": [
             {"endpoint": endpoint, "params": requests[endpoint].params, "pages": requests[endpoint].pages}
-            for endpoint in ENDPOINTS
+            for endpoint in endpoints
         ],
     }
+
+
+class EnvelopeWriter:
+    """Writes the console file envelope to a binary file request by request and page by page.
+
+    The bytes are those of `to_bytes(build_envelope(...))` for the same input: each part is the `json.dumps` text
+    of an envelope or request object with an empty list, cut before that list's closing brackets.
+    """
+
+    def __init__(self, out: IO[bytes], period: Period, organization_id: str, fetched_at: datetime) -> None:
+        self._out = out
+        self._first_request = True
+        self._first_page = True
+        self._write(_open_list(build_envelope(period, organization_id, fetched_at, {}, endpoints=())))
+
+    def start_request(self, endpoint: str, params: dict[str, Any]) -> None:
+        if not self._first_request:
+            self._write(", ")
+        self._first_request = False
+        self._first_page = True
+        self._write(_open_list({"endpoint": endpoint, "params": params, "pages": []}))
+
+    def page(self, page: dict[str, Any]) -> None:
+        if not self._first_page:
+            self._write(", ")
+        self._first_page = False
+        self._write(json.dumps(page, ensure_ascii=False))
+
+    def end_request(self) -> None:
+        self._write("]}")
+
+    def finish(self) -> None:
+        self._write("]}")
+
+    def _write(self, text: str) -> None:
+        self._out.write(text.encode("utf-8"))
+
+
+def _open_list(document: dict[str, Any]) -> str:
+    """The JSON text of `document`, whose last member is an empty list, without the closing `]}`."""
+    text = json.dumps(document, ensure_ascii=False)
+    if not text.endswith("[]}"):
+        raise ValueError("the last member must be an empty list")
+    return text[:-2]
 
 
 def build_status(

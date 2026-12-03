@@ -137,7 +137,7 @@ def test_req_2162_23_aws_vm_day_two() -> None:
     assert "docker rm -f emma-anthropic-import-agent" in changing
     assert "add `AGENT_RUN_TIME=HH:MM` (UTC) to `/etc/emma-agent/agent.env`" in changing
     assert "--secret-id emma-anthropic-agent/admin-api-key --secret-string file://" in changing
-    assert "--secret-id emma-anthropic-agent/agent-bucket-key --query SecretString" in changing
+    assert "--secret-id emma-anthropic-agent/agent-bucket-key \\\n    --query SecretString" in changing
     upgrade = README.split("\n## Upgrade\n")[1].split("\n## ")[0]
     assert "[Changing the AWS VM](#changing-the-aws-vm)" in upgrade
     assert "new VM" not in README
@@ -173,7 +173,9 @@ def test_req_2162_24_vm_docker_run_commands_hardened() -> None:
         assert "--read-only" in options
         assert options[options.index("--cap-drop") + 1] == "ALL"
         assert options[options.index("--security-opt") + 1] == "no-new-privileges"
-        for forbidden in ("--privileged", "--cap-add", "-v", "--volume", "--mount", "--tmpfs"):
+        assert options[options.index("--tmpfs") + 1] == "/tmp:rw,noexec,nosuid,size=512m"
+        assert options.count("--tmpfs") == 1
+        for forbidden in ("--privileged", "--cap-add", "-v", "--volume", "--mount"):
             assert forbidden not in options
 
 
@@ -186,5 +188,53 @@ def test_req_2162_10_readme_azure_pod_label() -> None:
     assert "kubectl delete job" not in README
     assert (
         "A `helm upgrade` that changes the pods, such as a new version, `agent.runTime` or `podLabels`, "
-        "creates a new first-run Job" in helm_section
+        "creates a new first-run Job, which runs `run` once, and Helm removes the old one; an upgrade that changes "
+        "nothing in the pods keeps the finished Job and does not run it again." in helm_section
     )
+
+
+def test_req_2162_23_bucket_env_rotation_is_checked_before_replacing() -> None:
+    changing = _section("#### Changing the AWS VM")
+    block = next(block for block in _code_blocks(changing) if "agent-bucket-key" in block)
+    assert block.splitlines()[0] == 'tmp="$(mktemp /etc/emma-agent/bucket.env.XXXXXX)"'
+    assert '--query SecretString --output text >"$tmp"' in block
+    assert ">/etc/emma-agent/bucket.env" not in block
+    fetch = block.index('>"$tmp"')
+    first_check = block.index("grep -q '^AGENT_BUCKET_ACCESS_KEY_ID=.' \"$tmp\"")
+    second_check = block.index("grep -q '^AGENT_BUCKET_SECRET_ACCESS_KEY=.' \"$tmp\"")
+    replace = block.index('mv "$tmp" /etc/emma-agent/bucket.env && echo "bucket.env replaced"')
+    assert fetch < first_check < second_check < replace < block.index("else")
+    assert 'rm -f "$tmp"' in block[block.index("else") :]
+    assert "docker" not in block
+    assert "recreate the container only after `bucket.env replaced` is printed" in changing
+
+
+def test_req_2162_10_upgrade_reapplies_own_image_values() -> None:
+    upgrade = README.split("\n## Upgrade\n")[1].split("\n## ")[0]
+    for text in (
+        "`--reset-then-reuse-values` starts from the new chart's values and applies your own values again, "
+        "including an `image.tag` or `image.digest` you set yourself",
+        "upgrade with `--reset-values` and pass all your other values again",
+        "Run the command with `--dry-run` first and check that every `image:` line shows the new version and the "
+        "image digest from the release notes",
+    ):
+        assert text in upgrade, text
+
+
+def test_req_2162_14_runs_do_not_overlap() -> None:
+    refetch = README.split("\n## Re-fetch\n")[1].split("\n## ")[0]
+    assert "can overlap and write to the same bucket and prefix" in refetch
+    jobs = "`kubectl get jobs -l app.kubernetes.io/instance=emma-anthropic-import-agent` shows no Job still running"
+    assert jobs in refetch
+    assert "`docker stop emma-anthropic-import-agent`" in refetch
+    assert "`docker start emma-anthropic-import-agent`" in refetch
+    assert refetch.index("can overlap") < refetch.index("1. AWS VM:")
+
+
+def test_req_2162_25_readme_vpc_needs_subnet_and_input_checks() -> None:
+    aws = _section("### AWS template")
+    assert "`VPC_ID` (needs `SUBNET_ID`)" in aws
+    assert "The path prefix may be any text and the endpoint URL any `https://` URL, each on one line" in aws
+    assert "a line break is rejected, because Docker's `--env-file` holds one line per variable" in aws
+    assert "with `SKIP_BUCKET_SETUP=true` only no spaces or line breaks" in aws
+    assert "ttlSecondsAfterFinished" not in README
