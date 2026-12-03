@@ -72,3 +72,119 @@ def test_req_2162_09_no_autoupdate_text() -> None:
         assert "imagepullpolicy: always" not in lowered
         assert not re.search(r"crontab|cron\.d|systemctl enable --now \S*update", lowered)
     assert "never pulls a newer image" in README
+
+
+def _section(heading: str) -> str:
+    return README.split(f"{heading}\n")[1].split("\n#")[0]
+
+
+def test_req_2162_25_admin_key_secret_not_on_command_line() -> None:
+    helm_section = README.split("### Helm chart")[1].split("### docker run")[0]
+    [create] = [line for line in helm_section.splitlines() if "create secret generic anthropic-admin-key" in line]
+    arguments, _, stdin = create.partition("<<<")
+    assert "--from-file=key=/dev/stdin" in arguments
+    assert "ADMIN_API_KEY" not in arguments
+    assert stdin == '"$ADMIN_API_KEY"'
+    assert 'read -r -s -p "Anthropic Admin API key: " ADMIN_API_KEY' in helm_section
+    assert "--from-literal=key=" not in README
+
+
+def test_req_2162_25_helm_installs_the_verified_chart_digest() -> None:
+    install = next(block for block in _code_blocks(README) if "helm install" in block)
+    reference = "oci://ghcr.io/emma-community/charts/emma-anthropic-import-agent@sha256:<chart digest>"
+    assert reference in install
+    refetch = README.split("\n## Re-fetch\n")[1].split("\n## ")[0]
+    assert reference in refetch
+    upgrade = README.split("\n## Upgrade\n")[1].split("\n## ")[0]
+    assert f"helm upgrade --reset-then-reuse-values emma-anthropic-import-agent {reference}" in upgrade
+    commands = re.findall(r"helm (?:install|upgrade) [^`]*", README)
+    assert len(commands) == 3
+    for command in commands:
+        assert reference in command, command
+        assert not re.search(r"emma-anthropic-import-agent:[^\s@]+@sha256", command), command
+
+
+def test_req_2162_25_bucket_key_secret_not_on_command_line() -> None:
+    helm_section = README.split("### Helm chart")[1].split("### docker run")[0]
+    command = helm_section.replace("\\\n", " ")
+    [create] = [line for line in command.splitlines() if "create secret generic agent-bucket-keys" in line]
+    arguments, _, stdin = create.partition("<<<")
+    assert "--from-file=secretAccessKey=/dev/stdin" in arguments
+    assert "AGENT_KEY_SECRET" not in arguments
+    assert stdin == '"$AGENT_KEY_SECRET"'
+    assert 'read -r -s -p "Agent secret access key: " AGENT_KEY_SECRET' in helm_section
+    assert "--from-literal=secretAccessKey" not in README
+    for line in command.splitlines():
+        if line.startswith(("kubectl", "helm")):
+            assert "SECRET" not in line.partition("<<<")[0], line
+            assert "ADMIN_API_KEY" not in line.partition("<<<")[0], line
+
+
+def test_req_2162_25_install_time_egress_has_release_assets() -> None:
+    install_time = _section("### Install-time traffic")
+    assert "`github.com` and `release-assets.githubusercontent.com` to download `cosign`" in install_time
+    assert "release-assets.githubusercontent.com" not in _section("### Running agent")
+
+
+def test_req_2162_23_aws_vm_day_two() -> None:
+    changing = _section("#### Changing the AWS VM")
+    assert "Session Manager" in changing
+    assert "Default Host Management Configuration" in changing
+    assert "`ENABLE_SSM=true`" in changing
+    assert "1. Upgrade:" in changing
+    assert "`cosign verify`" in changing
+    assert "Do not start the new image when the check fails." in changing
+    assert "docker rm -f emma-anthropic-import-agent" in changing
+    assert "add `AGENT_RUN_TIME=HH:MM` (UTC) to `/etc/emma-agent/agent.env`" in changing
+    assert "--secret-id emma-anthropic-agent/admin-api-key --secret-string file://" in changing
+    assert "--secret-id emma-anthropic-agent/agent-bucket-key --query SecretString" in changing
+    upgrade = README.split("\n## Upgrade\n")[1].split("\n## ")[0]
+    assert "[Changing the AWS VM](#changing-the-aws-vm)" in upgrade
+    assert "new VM" not in README
+    assert "AWS template with the new" not in README
+    assert "SSH" not in README
+    aws = _section("### AWS template")
+    for name in ("`ENABLE_SSM` (`true` or `false`, default `false`)", "`SUBNET_ID`"):
+        assert name in aws
+    assert "outbound internet access through a public IP or a NAT gateway" in aws
+    assert "it must be in `VPC_ID` when both are set" in aws
+
+
+def test_req_2162_23_ssm_rights_described() -> None:
+    aws = _section("### AWS template")
+    assert "and nothing else" not in aws
+    assert "whose inline policy reads exactly those two secrets" in aws
+    for text in (
+        "`AmazonSSMManagedInstanceCore`",
+        "`ssm:GetParameter*` on every parameter",
+        "`ssmmessages:*` and `ec2messages:*`",
+        "the agent container can use these rights through the instance metadata service",
+        "Default Host Management Configuration",
+        "is the narrower option",
+    ):
+        assert text in aws, text
+
+
+def test_req_2162_24_vm_docker_run_commands_hardened() -> None:
+    vm_commands = [command for command in _docker_run_commands() if "/etc/emma-agent/" in command]
+    assert len(vm_commands) == 2
+    for command in vm_commands:
+        options = command.replace("\\\n", " ").split()
+        assert "--read-only" in options
+        assert options[options.index("--cap-drop") + 1] == "ALL"
+        assert options[options.index("--security-opt") + 1] == "no-new-privileges"
+        for forbidden in ("--privileged", "--cap-add", "-v", "--volume", "--mount", "--tmpfs"):
+            assert forbidden not in options
+
+
+def test_req_2162_10_readme_azure_pod_label() -> None:
+    helm_section = README.split("### Helm chart")[1].split("### docker run")[0]
+    assert "--set-string 'podLabels.azure\\.workload\\.identity/use=true'" in helm_section
+    assert 'azure.workload.identity/use: "true"' in helm_section
+    assert "`podLabels` and `podAnnotations` are added to every pod of the chart." in helm_section
+    assert "post-install" not in README
+    assert "kubectl delete job" not in README
+    assert (
+        "A `helm upgrade` that changes the pods, such as a new version, `agent.runTime` or `podLabels`, "
+        "creates a new first-run Job" in helm_section
+    )

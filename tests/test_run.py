@@ -114,6 +114,7 @@ def test_req_2032_05_envelope_exact(storage: Storage, clock: FakeClock) -> None:
                             "model",
                             "service_tier",
                             "context_window",
+                            "speed",
                             "inference_geo",
                         ],
                     },
@@ -539,3 +540,42 @@ def test_req_2032_10_corrupt_gzip_still_writes_status(storage: Storage, clock: F
     document = status(storage)
     assert (document["organizationId"], document["organizationName"]) == (None, None)
     assert document["lastError"]["code"] == "ANTHROPIC_UNAVAILABLE"
+
+
+def test_req_2162_22_unexpected_exception_still_writes_status(
+    storage: Storage, clock: FakeClock, caplog: pytest.LogCaptureFixture
+) -> None:
+    def broken_client(key: Any) -> Any:
+        raise RuntimeError(f"unexpected {key.reveal()}")
+
+    caplog.set_level(logging.DEBUG)
+    result = run_once(make_config(), storage, now=clock.now, make_client=broken_client)
+    assert result.error is not None
+    assert result.error.code == "ANTHROPIC_UNAVAILABLE"
+    document = status(storage)
+    assert document["lastError"] == {
+        "code": "ANTHROPIC_UNAVAILABLE",
+        "message": "run failed: RuntimeError: unexpected ***",
+        "at": "2026-11-24T02:03:04Z",
+    }
+    assert document["keyCheck"] == "NOT_CHECKED"
+    assert "run failed: unexpected RuntimeError" in caplog.text
+    assert KEY not in caplog.text
+
+
+def test_req_2162_22_unreadable_key_store_is_no_key(
+    storage: Storage, clock: FakeClock, caplog: pytest.LogCaptureFixture
+) -> None:
+    fake = FakeAnthropic()
+    config = make_config(
+        AGENT_KEY_SOURCE="aws-secrets-manager",
+        AGENT_KEY_AWS_SECRET_ID="absent/admin-key",
+        AGENT_KEY_AWS_REGION="us-east-1",
+    )
+    result = go(config, storage, fake, clock)
+    assert fake.requests == []
+    assert result.error is None
+    document = status(storage)
+    assert (document["keyCheck"], document["lastError"]) == ("NOT_CHECKED", None)
+    warnings = [record.getMessage() for record in caplog.records if record.levelno == logging.WARNING]
+    assert any(message.startswith("Admin API key source aws-secrets-manager unreadable: ") for message in warnings)

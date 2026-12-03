@@ -15,7 +15,6 @@ spec:
       backoffLimit: 0
       template:
         metadata:
-          labels:
-            {{- include "agent.labels" . | nindent 12 }}
+          {{- include "agent.podMetadata" . | nindent 10 }}
         spec:
           {{- include "agent.podSpec" (dict "root" . "args" (list "run")) | nindent 10 }}

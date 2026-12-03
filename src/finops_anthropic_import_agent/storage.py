@@ -4,7 +4,7 @@ import ipaddress
 import re
 import socket
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
 from urllib.parse import urlsplit
@@ -29,7 +29,7 @@ class BucketSettings:
     endpoint_url: str
     bucket: str
     access_key_id: str
-    secret_access_key: str
+    secret_access_key: str = field(repr=False)
     region: str = DEFAULT_REGION
     virtual_hosted: bool = False
     prefix: str = ""

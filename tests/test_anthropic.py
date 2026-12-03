@@ -71,6 +71,7 @@ def test_req_2032_01_usage_grouping(clock: FakeClock) -> None:
         "model",
         "service_tier",
         "context_window",
+        "speed",
         "inference_geo",
     ]
     assert params["bucket_width"] == ["1d"]
@@ -262,3 +263,87 @@ def test_req_2032_10_network_error_after_reattempts(clock: FakeClock) -> None:
         client.fetch(ME, START, END)
     assert error.value.code == "ANTHROPIC_UNAVAILABLE"
     assert error.value.status is None
+
+
+def test_req_2162_20_usage_grouping_has_speed_and_no_beta_header(clock: FakeClock) -> None:
+    fake = FakeAnthropic()
+    fetch_all(make(fake, clock))
+    usage = next(item for item in fake.requests if item.path == USAGE_REPORT)
+    assert usage.params["group_by[]"] == [
+        "account_id",
+        "api_key_id",
+        "service_account_id",
+        "workspace_id",
+        "model",
+        "service_tier",
+        "context_window",
+        "speed",
+        "inference_geo",
+    ]
+    assert usage.params["bucket_width"] == ["1d"]
+    for item in fake.requests:
+        assert not [name for name in item.headers if name.lower() == "anthropic-beta"]
+
+
+@pytest.mark.parametrize(
+    ("endpoint", "cursor_key"),
+    [(COST_REPORT, "next_page"), (USAGE_REPORT, "next_page"), (USERS, "last_id"), (WORKSPACES, "last_id")],
+)
+def test_req_2162_26_repeated_cursor_fails(clock: FakeClock, endpoint: str, cursor_key: str) -> None:
+    cursors = ["c1", "c2", "c1"]
+
+    def pages(request: httpx.Request, index: int) -> httpx.Response:
+        return httpx.Response(200, json={"data": [index], "has_more": True, cursor_key: cursors[index]})
+
+    fake = FakeAnthropic({endpoint: pages})
+    with pytest.raises(RunError) as error:
+        make(fake, clock).fetch(endpoint, START, END)
+    assert error.value.code == "ANTHROPIC_UNAVAILABLE"
+    assert error.value.status is None
+    assert len(fake.requests) == 3
+
+
+def test_req_2162_26_distinct_cursors_are_followed(clock: FakeClock) -> None:
+    def pages(request: httpx.Request, index: int) -> httpx.Response:
+        return httpx.Response(200, json={"data": [index], "has_more": index < 2, "next_page": f"c{index + 1}"})
+
+    fetched = make(FakeAnthropic({COST_REPORT: pages}), clock).fetch(COST_REPORT, START, END)
+    assert len(fetched.pages) == 3
+
+
+def _undecodable(request: httpx.Request, index: int) -> httpx.Response:
+    return httpx.Response(200, content=b"not gzip", headers={"Content-Encoding": "gzip"})
+
+
+def test_req_2162_26_decoding_error_handled_like_network_error(clock: FakeClock) -> None:
+    fake = FakeAnthropic({ME: _undecodable})
+    with pytest.raises(RunError) as error:
+        make(fake, clock).fetch(ME, START, END)
+    assert error.value.code == "ANTHROPIC_UNAVAILABLE"
+    assert error.value.status is None
+    assert error.value.message == "GET /v1/organizations/me failed: DecodingError"
+    assert len(fake.requests) == 4
+    assert clock.sleeps == [60.0, 60.0, 60.0]
+
+
+def test_req_2162_26_decoding_error_retried(clock: FakeClock) -> None:
+    def respond(request: httpx.Request, index: int) -> httpx.Response:
+        return _undecodable(request, index) if index == 0 else httpx.Response(200, json={"id": "org-1"})
+
+    fetched = make(FakeAnthropic({ME: respond}), clock).fetch(ME, START, END)
+    assert fetched.pages == [{"id": "org-1"}]
+    assert clock.sleeps == [60.0]
+
+
+@pytest.mark.parametrize(
+    ("header", "wait"),
+    [("inf", 60.0), ("nan", 60.0), ("-1", 60.0), ("abc", 60.0), ("0", 0.0), ("2.5", 2.5), ("86400", 86400.0)],
+)
+def test_req_2162_26_retry_after_values(clock: FakeClock, header: str, wait: float) -> None:
+    def respond(request: httpx.Request, index: int) -> httpx.Response:
+        if index == 0:
+            return httpx.Response(429, headers={"Retry-After": header})
+        return httpx.Response(200, json={"id": "org-1"})
+
+    make(FakeAnthropic({ME: respond}), clock).fetch(ME, START, END)
+    assert clock.sleeps == [wait]

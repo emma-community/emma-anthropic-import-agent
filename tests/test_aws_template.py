@@ -300,7 +300,15 @@ def test_req_2162_12_policies_empty_prefix(empty_prefix_run: ScriptRun) -> None:
     assert "Path prefix: \n" in empty_prefix_run.result.stdout
 
 
-def _user_data_run(user_data: str, cosign_exit: int) -> tuple[ToolResult, list[str], str]:
+def _pinned_cosign_checksums() -> dict[str, str]:
+    """The cosign checksums pinned in the script, by architecture: what the genuine downloads hash to."""
+    text = SCRIPT.read_text(encoding="utf-8")
+    return dict(re.findall(r'^COSIGN_SHA256_(AMD64|ARM64)="([0-9a-f]{64})"$', text, re.MULTILINE))
+
+
+def _user_data_run(
+    user_data: str, cosign_exit: int, downloaded_sha256: dict[str, str] | None = None, machine: str = "x86_64"
+) -> tuple[ToolResult, list[str], str]:
     driver = """
 export PATH=/fakebin:$PATH FAKE_LOG=/work/calls.log
 mkdir -p /usr/local/bin && cp /fakebin/cosign /usr/local/bin/cosign
@@ -320,12 +328,21 @@ cat /work/calls.log
         ["bash", "-c", "bash /work/driver.sh; echo ==stderr; cat /work/stderr.txt"],
         files=files,
         modes=_fake_modes(),
-        environment={"FAKE_COSIGN_EXIT": str(cosign_exit)},
+        environment={
+            "FAKE_COSIGN_EXIT": str(cosign_exit),
+            "FAKE_UNAME_M": machine,
+            **{
+                f"FAKE_SHA256_{arch}": checksum
+                for arch, checksum in (downloaded_sha256 or _pinned_cosign_checksums()).items()
+            },
+        },
     )
     head, _, stderr = result.stdout.partition("==stderr\n")
     exit_code = int(re.search(r"exit=(\d+)", head).group(1))  # type: ignore[union-attr]
     env = re.search(r"env=(.*)", head)
-    calls = [line for line in head.splitlines() if line.startswith(("cosign ", "docker ", "aws "))]
+    calls = [
+        line for line in head.splitlines() if line.startswith(("cosign ", "docker ", "aws ", "sha256sum ", "curl "))
+    ]
     return ToolResult(exit_code, head, stderr), calls, env.group(1) if env else ""
 
 
@@ -397,3 +414,140 @@ def test_req_2162_09_install_template_uses_pinned_image() -> None:
     assert 'IMAGE_REPOSITORY="ghcr.io/emma-community/emma-anthropic-import-agent"' in text
     assert "--restart unless-stopped" in text
     assert "docker pull" not in text
+
+
+@pytest.mark.integration
+def test_req_2162_25_wrong_cosign_checksum_stops_the_install(user_data: str) -> None:
+    assert sorted(_pinned_cosign_checksums()) == ["AMD64", "ARM64"]
+    result, calls, _ = _user_data_run(user_data, 0, downloaded_sha256={"AMD64": "0" * 64, "ARM64": "0" * 64})
+    assert result.exit_code != 0
+    assert [c for c in calls if c.startswith("sha256sum ")] == ["sha256sum -c -"]
+    assert not [c for c in calls if c.startswith(("cosign ", "docker run"))]
+    assert "computed checksum did NOT match" in result.stderr
+    passed, passed_calls, _ = _user_data_run(user_data, 0)
+    assert passed.exit_code == 0, passed.stderr
+    assert [c for c in passed_calls if c.startswith("docker run")]
+
+
+@pytest.mark.integration
+def test_req_2162_24_vm_container_hardened(user_data: str) -> None:
+    _, calls, _ = _user_data_run(user_data, 0)
+    [run] = [c for c in calls if c.startswith("docker run")]
+    options = run.split()
+    assert "--read-only" in options
+    assert options[options.index("--cap-drop") + 1] == "ALL"
+    assert options[options.index("--security-opt") + 1] == "no-new-privileges"
+    for forbidden in ("--privileged", "--cap-add", "-v", "--volume", "--mount", "--tmpfs", "--user"):
+        assert forbidden not in options, forbidden
+    assert run.endswith(f"emma-anthropic-import-agent:1.0.0@{DIGEST} serve")
+
+
+@pytest.mark.integration
+def test_req_2162_23_ssm_off_by_default(full_run: ScriptRun) -> None:
+    assert full_run.find("iam attach-role-policy") == []
+    statements = json.loads(full_run.find("iam put-role-policy")[0].option("--policy-document"))["Statement"]
+    assert len(statements) == 1
+
+
+@pytest.mark.integration
+def test_req_2162_23_enable_ssm_attaches_core_policy(docker_daemon: None) -> None:
+    run = _run_script(f"{ADMIN_KEY}\n", {**BASE_ENV, "ENABLE_SSM": "true"})
+    assert run.result.exit_code == 0, run.result.stderr
+    [attach] = run.find("iam attach-role-policy")
+    assert attach.option("--role-name") == "emma-anthropic-agent-vm"
+    assert attach.option("--policy-arn") == "arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore"
+    assert run.index("iam create-role") < run.index("iam attach-role-policy") < run.index("ec2 run-instances")
+    policy = json.loads(run.find("iam put-role-policy")[0].option("--policy-document"))
+    assert policy["Statement"] == [
+        {
+            "Effect": "Allow",
+            "Action": "secretsmanager:GetSecretValue",
+            "Resource": [
+                "arn:aws:secretsmanager:eu-central-1:123456789012:secret:emma-anthropic-agent/admin-api-key-AbCdEf",
+                "arn:aws:secretsmanager:eu-central-1:123456789012:secret:emma-anthropic-agent/agent-bucket-key-AbCdEf",
+            ],
+        }
+    ]
+
+
+@pytest.mark.integration
+def test_req_2162_25_default_vm_network_and_x86_64_image(full_run: ScriptRun) -> None:
+    [types] = full_run.find("ec2 describe-instance-types")
+    assert types.option("--instance-types") == "t3.micro"
+    assert full_run.index("ec2 describe-instance-types") < full_run.index("s3api create-bucket")
+    [parameter] = full_run.find("ssm get-parameter")
+    assert parameter.option("--name") == "/aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64"
+    assert full_run.find("ec2 describe-subnets") == []
+    assert full_run.find("ec2 create-security-group")[0].option("--vpc-id") == "vpc-123"
+    assert "--subnet-id" not in full_run.find("ec2 run-instances")[0].args
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    ("instance_type", "architecture"), [("t4g.small", "arm64"), ("t2.micro", "x86_64"), ("m7g.large", "arm64")]
+)
+def test_req_2162_25_image_matches_instance_architecture(
+    docker_daemon: None, instance_type: str, architecture: str
+) -> None:
+    run = _run_script(f"{ADMIN_KEY}\n", {**BASE_ENV, "INSTANCE_TYPE": instance_type})
+    assert run.result.exit_code == 0, run.result.stderr
+    parameter = run.find("ssm get-parameter")[0].option("--name")
+    assert parameter == f"/aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-{architecture}"
+    assert run.find("ec2 run-instances")[0].option("--instance-type") == instance_type
+
+
+@pytest.mark.integration
+def test_req_2162_25_subnet_override(docker_daemon: None) -> None:
+    run = _run_script(f"{ADMIN_KEY}\n", {**BASE_ENV, "SUBNET_ID": "subnet-789"})
+    assert run.result.exit_code == 0, run.result.stderr
+    assert run.find("ec2 describe-subnets")[0].option("--subnet-ids") == "subnet-789"
+    assert run.index("ec2 describe-subnets") < run.index("s3api create-bucket")
+    assert run.find("ec2 describe-vpcs") == []
+    assert run.find("ec2 create-security-group")[0].option("--vpc-id") == "vpc-456"
+    assert run.find("ec2 run-instances")[0].option("--subnet-id") == "subnet-789"
+    same_vpc = _run_script(f"{ADMIN_KEY}\n", {**BASE_ENV, "SUBNET_ID": "subnet-789", "VPC_ID": "vpc-456"})
+    assert same_vpc.result.exit_code == 0, same_vpc.result.stderr
+    assert same_vpc.find("ec2 create-security-group")[0].option("--vpc-id") == "vpc-456"
+
+
+def _created_nothing(run: ScriptRun) -> None:
+    assert [call.command for call in run.calls if call.args[1].startswith(("describe-", "get-"))] == [
+        call.command for call in run.calls
+    ]
+
+
+@pytest.mark.integration
+def test_req_2162_25_subnet_outside_vpc_fails_before_anything_is_created(docker_daemon: None) -> None:
+    run = _run_script(f"{ADMIN_KEY}\n", {**BASE_ENV, "SUBNET_ID": "subnet-789", "VPC_ID": "vpc-999"})
+    assert run.result.exit_code != 0
+    assert "SUBNET_ID subnet-789 is in vpc-456, not in VPC_ID vpc-999" in run.result.stderr
+    assert [call.command for call in run.calls] == ["ec2 describe-instance-types", "ec2 describe-subnets"]
+    _created_nothing(run)
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("value", ["yes", "TRUE", "1", ""])
+def test_req_2162_23_enable_ssm_only_true_or_false(docker_daemon: None, value: str) -> None:
+    run = _run_script(f"{ADMIN_KEY}\n", {**BASE_ENV, "ENABLE_SSM": value})
+    if value == "":
+        assert run.result.exit_code == 0, run.result.stderr
+        assert run.find("iam attach-role-policy") == []
+        return
+    assert run.result.exit_code != 0
+    assert f"ENABLE_SSM must be true or false, not {value}" in run.result.stderr
+    assert run.calls == []
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(("machine", "arch"), [("x86_64", "amd64"), ("aarch64", "arm64")])
+def test_req_2162_25_cosign_checksum_of_the_downloaded_architecture(user_data: str, machine: str, arch: str) -> None:
+    pinned = _pinned_cosign_checksums()
+    result, calls, _ = _user_data_run(user_data, 0, machine=machine)
+    assert result.exit_code == 0, result.stderr
+    [download] = [c for c in calls if c.startswith("curl ")]
+    assert download.endswith(f"/cosign-linux-{arch}")
+    assert [c for c in calls if c.startswith("docker run")]
+    swapped = {"AMD64": pinned["ARM64"], "ARM64": pinned["AMD64"]}
+    failed, failed_calls, _ = _user_data_run(user_data, 0, downloaded_sha256=swapped, machine=machine)
+    assert failed.exit_code != 0
+    assert not [c for c in failed_calls if c.startswith(("cosign ", "docker run"))]

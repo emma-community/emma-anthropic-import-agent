@@ -1,4 +1,24 @@
 #!/usr/bin/env bash
-# Fake sha256sum for tests: records the call and accepts every checksum.
-echo "sha256sum $*" >>"${FAKE_LOG:-/dev/null}"
-cat >/dev/null
+# Fake sha256sum for tests: records the call. The file named in a "<sha256>  <file>" line on stdin is taken to be the
+# cosign binary of the architecture the last fake curl call downloaded, with the checksum FAKE_SHA256_AMD64 or
+# FAKE_SHA256_ARM64; a line with any other sha256 fails like the real `sha256sum -c`.
+log="${FAKE_LOG:-/dev/null}"
+downloaded="$(grep -o 'cosign-linux-[a-z0-9]*' "$log" 2>/dev/null | tail -n 1)"
+echo "sha256sum $*" >>"$log"
+case "${downloaded#cosign-linux-}" in
+amd64) actual="${FAKE_SHA256_AMD64:-}" ;;
+arm64) actual="${FAKE_SHA256_ARM64:-}" ;;
+*) actual="" ;;
+esac
+status=1
+while read -r expected file; do
+  if [[ -n $actual && $expected == "$actual" ]]; then
+    echo "${file}: OK"
+    status=0
+  else
+    echo "${file}: FAILED"
+    echo "sha256sum: WARNING: 1 computed checksum did NOT match" >&2
+    exit 1
+  fi
+done
+exit "$status"

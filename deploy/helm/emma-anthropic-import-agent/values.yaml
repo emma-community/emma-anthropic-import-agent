@@ -48,6 +48,15 @@ agent:
     http: ""
     noProxy: ""
 
+firstRun:
+  # The first-run Job is deleted this many seconds after it finishes.
+  ttlSecondsAfterFinished: 3600
+
+# Added to every pod: the daily CronJob, the first-run Job and the re-fetch Job. Azure workload identity needs
+# podLabels `azure.workload.identity/use: "true"`.
+podLabels: {}
+podAnnotations: {}
+
 resources:
   requests:
     cpu: "1"

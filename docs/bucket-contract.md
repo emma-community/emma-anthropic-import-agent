@@ -110,7 +110,7 @@ Error codes: see [Error codes](#error-codes).
 | `ANTHROPIC_KEY_REJECTED` | Permanent | Anthropic rejected the Admin API key (HTTP 401) | `AGENT_ERROR` |
 | `ANTHROPIC_PERMISSION_DENIED` | Permanent | The key lacks a permission (HTTP 403) | `AGENT_ERROR` |
 | `ANTHROPIC_REQUEST_FAILED` | Permanent | Any other HTTP 4xx response | `AGENT_ERROR` |
-| `ANTHROPIC_UNAVAILABLE` | Transient | HTTP 5xx or network error after the re-attempts | — |
+| `ANTHROPIC_UNAVAILABLE` | Transient | HTTP 5xx or network error after the re-attempts. It also covers a response the agent cannot read and an unexpected agent failure. | — |
 | `ANTHROPIC_RATE_LIMITED` | Transient | HTTP 429 after the re-attempts | — |
 | `BUCKET_WRITE_FAILED` | Transient | The agent could not write to the bucket | — |
 

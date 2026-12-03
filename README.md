@@ -49,8 +49,8 @@ If you install the agent from the emma application catalog, see emma documentati
 1. An S3 bucket with all four public-access-block settings on.
 2. Two IAM users with inline policies scoped to the path prefix: the agent access key (list, read and write `console/`, write `status/agent.json`, no delete) and emma's read-only access key (list and read `console/` and `status/`, no write, no delete).
 3. Two secrets in AWS Secrets Manager: the Admin API key and the agent access key. The keys are read without echo and passed to the AWS CLI through files that are removed at exit; they never appear on a command line.
-4. An IAM role for the VM that may read exactly those two secrets (`secretsmanager:GetSecretValue`) and nothing else, no S3 rights.
-5. A VM (Amazon Linux 2023, `t3.micro`) with IMDSv2 required (hop limit 2, so the container reaches it) and no inbound rule. On first boot the VM installs `docker` and `cosign` (pinned version, SHA-256 checked), fetches the agent access key into a root-only file, runs `cosign verify` on the pinned digest and starts the agent with `serve` only when the signature verifies. When the check fails the agent is not started and the reason is written to the VM console log.
+4. An IAM role for the VM whose inline policy reads exactly those two secrets (`secretsmanager:GetSecretValue`), no S3 rights. By default the role has nothing else. With `ENABLE_SSM=true` the role also gets the AWS managed policy `AmazonSSMManagedInstanceCore`, so that AWS Systems Manager can reach the VM; that policy also allows `ssm:GetParameter*` on every parameter of the account and region, and `ssmmessages:*` and `ec2messages:*`, and the agent container can use these rights through the instance metadata service. Default Host Management Configuration (see [Changing the AWS VM](#changing-the-aws-vm)) is the narrower option.
+5. A VM (Amazon Linux 2023 for the instance type's architecture, x86_64 or arm64; `t3.micro` by default) with IMDSv2 required (hop limit 2, so the container reaches it) and no inbound rule. On first boot the VM installs `docker` and `cosign` (pinned version, SHA-256 checked), fetches the agent access key into a root-only file, runs `cosign verify` on the pinned digest and starts the agent with `serve` only when the signature verifies. The container has a read-only root filesystem, no capabilities and `no-new-privileges`. When the check fails the agent is not started and the reason is written to the VM console log.
 6. The values for the connect form in emma, printed at the end: Endpoint URL, Region, Virtual-hosted-style addressing, Bucket name, Path prefix, Access Key ID and Secret Access Key (emma's read-only key; shown once).
 
 ```
@@ -60,21 +60,43 @@ AWS_REGION=eu-central-1 BUCKET_NAME=my-emma-agent-bucket AGENT_BACKFILL_START_DA
   AGENT_IMAGE_DIGEST=sha256:<digest> deploy/aws/install.sh
 ```
 
-The script asks for the Admin API key. Optional variables: `AGENT_BUCKET_PREFIX`, `BUCKET_ENDPOINT_URL`, `NAME_PREFIX` (default `emma-anthropic-agent`), `INSTANCE_TYPE` (default `t3.micro`), `AMI_SSM_PARAMETER`, `VPC_ID`. The VM runs the agent at start and then once a day at a per-installation minute between 00:00 and 05:59 UTC; the script does not set `AGENT_RUN_TIME`.
+The script asks for the Admin API key. Optional variables: `AGENT_BUCKET_PREFIX`, `BUCKET_ENDPOINT_URL`, `NAME_PREFIX` (default `emma-anthropic-agent`), `INSTANCE_TYPE` (default `t3.micro`), `AMI_SSM_PARAMETER` (default: the Amazon Linux 2023 parameter for the instance type's architecture), `VPC_ID`, `SUBNET_ID` (the VM's subnet; it must be in `VPC_ID` when both are set, and without `VPC_ID` the security group goes into the subnet's VPC; default: the default subnet of the default VPC; the subnet needs outbound internet access through a public IP or a NAT gateway), `ENABLE_SSM` (`true` or `false`, default `false`). The VM runs the agent at start and then once a day at a per-installation minute between 00:00 and 05:59 UTC; the script does not set `AGENT_RUN_TIME`.
 
 To use an existing bucket in any S3-compatible storage with keys you created by hand, set `SKIP_BUCKET_SETUP=true` and `BUCKET_NAME`, `BUCKET_ENDPOINT_URL`. The script then creates no bucket and no user, asks for the agent access key id and secret, still creates the secrets, role and VM, and prints a note instead of emma's read-only key: create that key yourself with the rights above.
 
 The script is not re-runnable: if a step fails, delete the resources the earlier steps created (users, secrets, role, instance profile, security group) and run it again.
 
-### Helm chart
+#### Changing the AWS VM
 
-Verify the chart signature (see [Versions and signatures](#versions-and-signatures)). Create a Secret with the Admin API key and a Secret with the agent bucket keys, then install; the published chart already carries the image digest of its version:
+The VM has no inbound rule; connect with AWS Systems Manager Session Manager. That needs either Default Host Management Configuration turned on in Systems Manager for the account and region, or the VM role from `ENABLE_SSM=true`, and outbound HTTPS from the VM to the Systems Manager endpoints. Run the commands below as root (`sudo -i`). The settings are in `/etc/emma-agent/agent.env` and `/etc/emma-agent/bucket.env`; the agent reads them when its container is created, so recreate the container after a change:
 
 ```
-kubectl create secret generic anthropic-admin-key --from-literal=key="$ADMIN_API_KEY"
-kubectl create secret generic agent-bucket-keys \
-  --from-literal=accessKeyId="$AGENT_KEY_ID" --from-literal=secretAccessKey="$AGENT_KEY_SECRET"
-helm install emma-anthropic-import-agent oci://ghcr.io/emma-community/charts/emma-anthropic-import-agent --version 1.0.0 \
+docker rm -f emma-anthropic-import-agent
+docker run -d --name emma-anthropic-import-agent --restart unless-stopped --read-only --cap-drop ALL \
+  --security-opt no-new-privileges --env-file /etc/emma-agent/agent.env --env-file /etc/emma-agent/bucket.env \
+  ghcr.io/emma-community/emma-anthropic-import-agent:1.0.0@sha256:<digest> serve
+```
+
+1. Upgrade: take the new version and its image digest from the release notes, run the `cosign verify` command of that version on the VM (see [Versions and signatures](#versions-and-signatures)), and recreate the container with the new version and digest in the image reference. Do not start the new image when the check fails.
+2. Run time: add `AGENT_RUN_TIME=HH:MM` (UTC) to `/etc/emma-agent/agent.env` and recreate the container.
+3. Admin API key: store the new key in the secret `<NAME_PREFIX>/admin-api-key` (AWS console, or `aws secretsmanager put-secret-value --secret-id emma-anthropic-agent/admin-api-key --secret-string file://<file with the key>`). The agent reads the secret at every run; nothing on the VM changes.
+4. Agent access key: store `AGENT_BUCKET_ACCESS_KEY_ID=<id>` and `AGENT_BUCKET_SECRET_ACCESS_KEY=<secret>` (one per line) in the secret `<NAME_PREFIX>/agent-bucket-key` the same way, then on the VM run `aws secretsmanager get-secret-value --region <region> --secret-id emma-anthropic-agent/agent-bucket-key --query SecretString --output text >/etc/emma-agent/bucket.env` and recreate the container.
+
+### Helm chart
+
+Verify the chart signature (see [Versions and signatures](#versions-and-signatures)) and install chart version 1.0.0 by the digest you verified (Helm checks a digest-only reference; with a tag in front of the digest it pulls the tag). Create a Secret with the Admin API key and a Secret with the agent bucket keys, both read from the terminal and passed on stdin, so no secret is on a command line, then install; the published chart already carries the image digest of its version. The commands are for bash:
+
+```
+read -r -s -p "Anthropic Admin API key: " ADMIN_API_KEY && echo
+kubectl create secret generic anthropic-admin-key --from-file=key=/dev/stdin <<<"$ADMIN_API_KEY"
+unset ADMIN_API_KEY
+read -r -p "Agent access key id: " AGENT_KEY_ID
+read -r -s -p "Agent secret access key: " AGENT_KEY_SECRET && echo
+kubectl create secret generic agent-bucket-keys --from-literal=accessKeyId="$AGENT_KEY_ID" \
+  --from-file=secretAccessKey=/dev/stdin <<<"$AGENT_KEY_SECRET"
+unset AGENT_KEY_SECRET
+helm install emma-anthropic-import-agent \
+  oci://ghcr.io/emma-community/charts/emma-anthropic-import-agent@sha256:<chart digest> \
   --set agent.backfillStartDate=2026-01-01 \
   --set agent.key.existingSecret=anthropic-admin-key \
   --set agent.bucket.existingSecret=agent-bucket-keys \
@@ -82,7 +104,7 @@ helm install emma-anthropic-import-agent oci://ghcr.io/emma-community/charts/emm
   --set agent.bucket.name=my-emma-agent-bucket
 ```
 
-The chart creates a `CronJob` that runs `run` once a day (`Etc/UTC`, no overlapping runs) and a post-install `Job` that runs `run` once. The default daily minute, between 00:00 and 05:59 UTC, is derived from the endpoint URL, bucket and prefix; set `agent.runTime=HH:MM` to change it. Other key sources: `agent.key.source=aws-secrets-manager` or `azure-key-vault` with the values in [`values.yaml`](deploy/helm/emma-anthropic-import-agent/values.yaml) and the cloud's workload identity annotation on the service account. Proxy and CA bundle settings are values and unset by default. The pods run as user 10001 with a read-only root filesystem and no capabilities, and request 1 vCPU and 512 MiB. `imagePullPolicy` is `IfNotPresent`; the chart never pulls a newer image. A cluster admission policy that enforces the signature is optional and not part of the chart.
+The chart creates a `CronJob` that runs `run` once a day (`Etc/UTC`, no overlapping runs) and a `Job` (`<release>-first-run-<hash of its pod template>`, up to 2 retries, deleted `firstRun.ttlSecondsAfterFinished` seconds after it finishes, default 3600) that runs `run` once at install. A `helm upgrade` that changes the pods, such as a new version, `agent.runTime` or `podLabels`, creates a new first-run Job, which runs `run` once. The default daily minute, between 00:00 and 05:59 UTC, is derived from the endpoint URL, bucket and prefix; set `agent.runTime=HH:MM` to change it. `podLabels` and `podAnnotations` are added to every pod of the chart. Other key sources: `agent.key.source=aws-secrets-manager` or `azure-key-vault` with the values in [`values.yaml`](deploy/helm/emma-anthropic-import-agent/values.yaml) and the cloud's workload identity annotation on the service account. Azure Workload Identity also needs a pod label: `--set serviceAccount.annotations.azure\.workload\.identity/client-id=<client id> --set-string 'podLabels.azure\.workload\.identity/use=true'`, which renders `azure.workload.identity/use: "true"`. Proxy and CA bundle settings are values and unset by default. The pods run as user 10001 with a read-only root filesystem and no capabilities, and request 1 vCPU and 512 MiB. `imagePullPolicy` is `IfNotPresent`; the chart never pulls a newer image. A cluster admission policy that enforces the signature is optional and not part of the chart.
 
 ### docker run
 
@@ -97,14 +119,18 @@ docker run -d --name emma-anthropic-import-agent --restart unless-stopped --env-
 
 ## Upgrade
 
-There is no automatic update. To upgrade, read the changelog, pick the new version and its digest from the release notes, verify the signature and change the pinned version and digest of the deployment: `helm upgrade ... --version <new version>`, a new `docker run` command, or a new VM from the AWS template with the new `AGENT_IMAGE_DIGEST`.
+There is no automatic update. To upgrade, read the changelog, pick the new version and its digests from the release notes, verify the signature and change the pinned version and digest of the deployment:
+
+1. AWS VM: recreate the container with the new image, see [Changing the AWS VM](#changing-the-aws-vm).
+2. Helm: `helm upgrade --reset-then-reuse-values emma-anthropic-import-agent oci://ghcr.io/emma-community/charts/emma-anthropic-import-agent@sha256:<chart digest>` with the chart digest of the new version (`--reuse-values` would keep the old image digest). The upgrade creates a new first-run Job, which runs `run` once.
+3. `docker run`: remove the container and start it with the new version and digest.
 
 ## Re-fetch
 
 `refetch --from YYYY-MM-DD` is a one-off run that fetches every month from that date to yesterday again. Start it again if it was interrupted.
 
-1. AWS VM: connect to the VM (AWS Systems Manager Session Manager or SSH) and run the agent once with the VM's settings: `sudo docker run --rm --env-file /etc/emma-agent/agent.env --env-file /etc/emma-agent/bucket.env ghcr.io/emma-community/emma-anthropic-import-agent:1.0.0@sha256:<digest> refetch --from 2026-01-01`.
-2. Helm: `helm upgrade --reuse-values --version 1.0.0 emma-anthropic-import-agent oci://ghcr.io/emma-community/charts/emma-anthropic-import-agent --set refetch.enabled=true --set refetch.from=2026-01-01` creates a one-off `Job`. Delete the Job when it is done and upgrade again with `--set refetch.enabled=false`.
+1. AWS VM: connect to the VM with Session Manager (see [Changing the AWS VM](#changing-the-aws-vm)) and run the agent once with the VM's settings: `sudo docker run --rm --read-only --cap-drop ALL --security-opt no-new-privileges --env-file /etc/emma-agent/agent.env --env-file /etc/emma-agent/bucket.env ghcr.io/emma-community/emma-anthropic-import-agent:1.0.0@sha256:<digest> refetch --from 2026-01-01`.
+2. Helm: `helm upgrade --reuse-values emma-anthropic-import-agent oci://ghcr.io/emma-community/charts/emma-anthropic-import-agent@sha256:<chart digest> --set refetch.enabled=true --set refetch.from=2026-01-01` creates a one-off `Job`. Delete the Job when it is done and upgrade again with `--set refetch.enabled=false`.
 3. `docker run`: `docker run --rm --env-file agent.env ghcr.io/emma-community/emma-anthropic-import-agent:1.0.0@sha256:<digest> refetch --from 2026-01-01`.
 
 ## Commands
@@ -162,7 +188,7 @@ The agent sends no telemetry, makes no update check and never calls emma. The ho
 The host that installs the agent, not the running agent, also connects to:
 
 1. The container registry `ghcr.io` to pull the image and the Helm chart.
-2. The package repositories of the VM's operating system (AWS template: Amazon Linux package repositories for `docker`) and `github.com` to download `cosign` (AWS template).
+2. The package repositories of the VM's operating system (AWS template: Amazon Linux package repositories for `docker`) and `github.com` and `release-assets.githubusercontent.com` to download `cosign` (AWS template).
 3. The Sigstore endpoints used by `cosign verify`: `tuf-repo-cdn.sigstore.dev`, `rekor.sigstore.dev`. Only the machine that runs `cosign verify` needs them.
 
 ## System requirements

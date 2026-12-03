@@ -1,17 +1,18 @@
+{{- /* The name carries a hash of the pod template: a Job's template cannot be changed, so an upgrade that changes it creates a new Job. */ -}}
+{{- $podMetadata := include "agent.podMetadata" . -}}
+{{- $podSpec := include "agent.podSpec" (dict "root" . "args" (list "run")) -}}
+{{- $hash := sha256sum (printf "%s\n%s" $podMetadata $podSpec) | trunc 8 -}}
 apiVersion: batch/v1
 kind: Job
 metadata:
-  name: {{ include "agent.fullname" . }}-first-run
+  name: {{ include "agent.fullname" . | trunc 44 | trimSuffix "-" }}-first-run-{{ $hash }}
   labels:
     {{- include "agent.labels" . | nindent 4 }}
-  annotations:
-    helm.sh/hook: post-install
-    helm.sh/hook-delete-policy: before-hook-creation
 spec:
-  backoffLimit: 0
+  backoffLimit: 2
+  ttlSecondsAfterFinished: {{ int .Values.firstRun.ttlSecondsAfterFinished }}
   template:
     metadata:
-      labels:
-        {{- include "agent.labels" . | nindent 8 }}
+      {{- $podMetadata | nindent 6 }}
     spec:
-      {{- include "agent.podSpec" (dict "root" . "args" (list "run")) | nindent 6 }}
+      {{- $podSpec | nindent 6 }}

@@ -29,7 +29,16 @@ NAME_PREFIX="${NAME_PREFIX:-emma-anthropic-agent}"
 BUCKET_ENDPOINT_URL="${BUCKET_ENDPOINT_URL:-https://s3.${AWS_REGION}.amazonaws.com}"
 SKIP_BUCKET_SETUP="${SKIP_BUCKET_SETUP:-false}"
 INSTANCE_TYPE="${INSTANCE_TYPE:-t3.micro}"
-AMI_SSM_PARAMETER="${AMI_SSM_PARAMETER:-/aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64}"
+ENABLE_SSM="${ENABLE_SSM:-false}"
+SUBNET_ID="${SUBNET_ID:-}"
+VPC_ID="${VPC_ID:-}"
+case "$ENABLE_SSM" in
+true | false) ;;
+*)
+  echo "ENABLE_SSM must be true or false, not ${ENABLE_SSM}" >&2
+  exit 1
+  ;;
+esac
 
 # The prefix without leading or trailing slashes; object paths get "<prefix>/" in front only when it is not empty.
 prefix="${AGENT_BUCKET_PREFIX:-}"
@@ -39,6 +48,31 @@ object_prefix="${prefix:+${prefix}/}"
 
 export AWS_DEFAULT_REGION="$AWS_REGION"
 export AWS_PAGER=""
+
+# The Amazon Linux 2023 image that matches the instance type's architecture, checked before anything is created.
+if [[ -z ${AMI_SSM_PARAMETER:-} ]]; then
+  architectures="$(aws ec2 describe-instance-types --instance-types "$INSTANCE_TYPE" \
+    --query 'InstanceTypes[0].ProcessorInfo.SupportedArchitectures' --output text)"
+  case " ${architectures} " in
+  *[[:space:]]arm64[[:space:]]*) ami_architecture=arm64 ;;
+  *[[:space:]]x86_64[[:space:]]*) ami_architecture=x86_64 ;;
+  *)
+    echo "instance type ${INSTANCE_TYPE} supports neither x86_64 nor arm64 (${architectures})" >&2
+    exit 1
+    ;;
+  esac
+  AMI_SSM_PARAMETER="/aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-${ami_architecture}"
+fi
+
+# The security group must be in the VPC of the VM's subnet.
+if [[ -n $SUBNET_ID ]]; then
+  subnet_vpc_id="$(aws ec2 describe-subnets --subnet-ids "$SUBNET_ID" --query 'Subnets[0].VpcId' --output text)"
+  if [[ -n $VPC_ID && $VPC_ID != "$subnet_vpc_id" ]]; then
+    echo "SUBNET_ID ${SUBNET_ID} is in ${subnet_vpc_id}, not in VPC_ID ${VPC_ID}" >&2
+    exit 1
+  fi
+  VPC_ID="$subnet_vpc_id"
+fi
 
 umask 077
 work="$(mktemp -d)"
@@ -117,6 +151,11 @@ trust_policy='{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal"
 role_policy="{\"Version\":\"2012-10-17\",\"Statement\":[{\"Effect\":\"Allow\",\"Action\":\"secretsmanager:GetSecretValue\",\"Resource\":[\"${admin_secret_arn}\",\"${bucket_secret_arn}\"]}]}"
 aws iam create-role --role-name "$role_name" --assume-role-policy-document "$trust_policy" >/dev/null
 aws iam put-role-policy --role-name "$role_name" --policy-name read-agent-secrets --policy-document "$role_policy"
+if [[ $ENABLE_SSM == "true" ]]; then
+  # Lets AWS Systems Manager Session Manager reach the VM, which has no inbound rule.
+  echo "   ENABLE_SSM=true: the role also gets the AWS managed policy AmazonSSMManagedInstanceCore" >&2
+  aws iam attach-role-policy --role-name "$role_name" --policy-arn arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore
+fi
 aws iam create-instance-profile --instance-profile-name "$role_name" >/dev/null
 aws iam add-role-to-instance-profile --instance-profile-name "$role_name" --role-name "$role_name"
 aws iam wait instance-profile-exists --instance-profile-name "$role_name"
@@ -159,11 +198,12 @@ chmod 600 /etc/emma-agent/agent.env /etc/emma-agent/bucket.env
 if ! cosign verify --certificate-identity ${SIGNER_IDENTITY} --certificate-oidc-issuer ${SIGNER_ISSUER} ${IMAGE_REPOSITORY}@${AGENT_IMAGE_DIGEST}; then
   fail "signature check failed for ${IMAGE_REPOSITORY}@${AGENT_IMAGE_DIGEST}; the agent is not started"
 fi
-docker run -d --name emma-anthropic-import-agent --restart unless-stopped --env-file /etc/emma-agent/agent.env --env-file /etc/emma-agent/bucket.env ${IMAGE_REPOSITORY}:${AGENT_VERSION}@${AGENT_IMAGE_DIGEST} serve
+docker run -d --name emma-anthropic-import-agent --restart unless-stopped --read-only --cap-drop ALL --security-opt no-new-privileges --env-file /etc/emma-agent/agent.env --env-file /etc/emma-agent/bucket.env ${IMAGE_REPOSITORY}:${AGENT_VERSION}@${AGENT_IMAGE_DIGEST} serve
 EOF
 )"
 
 aws ec2 run-instances --image-id "$ami_id" --instance-type "$INSTANCE_TYPE" --security-group-ids "$sg_id" \
+  ${SUBNET_ID:+--subnet-id "$SUBNET_ID"} \
   --iam-instance-profile "Name=${role_name}" \
   --metadata-options "HttpTokens=required,HttpPutResponseHopLimit=2,HttpEndpoint=enabled" \
   --user-data "$user_data" \

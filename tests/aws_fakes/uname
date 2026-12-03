@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+# Fake uname for tests: `uname -m` prints FAKE_UNAME_M (default x86_64).
+if [[ ${1:-} == "-m" ]]; then
+  echo "${FAKE_UNAME_M:-x86_64}"
+else
+  exec /bin/uname "$@"
+fi

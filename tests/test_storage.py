@@ -231,6 +231,15 @@ def start_minio(domain: str | None) -> Iterator[int]:
         yield int(container.get_exposed_port(9000))
 
 
+def test_req_2162_26_secret_access_key_not_in_repr() -> None:
+    bucket_settings = BucketSettings(ENDPOINT, BUCKET, "AKIATESTTESTTEST", "bucket-secret-value")
+    text = repr(bucket_settings)
+    assert "bucket-secret-value" not in text
+    assert "secret_access_key" not in text
+    assert "access_key_id='AKIATESTTESTTEST'" in text
+    assert bucket_settings.secret_access_key == "bucket-secret-value"
+
+
 @pytest.fixture(scope="module")
 def minio_path_style(docker_daemon: None) -> Iterator[int]:
     yield from start_minio(None)

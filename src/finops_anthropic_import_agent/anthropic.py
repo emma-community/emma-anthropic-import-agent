@@ -1,5 +1,6 @@
 """Read-only client for the six Anthropic Admin API requests the agent is allowed to make."""
 
+import math
 import ssl
 import time
 from collections.abc import Callable
@@ -39,6 +40,7 @@ USAGE_GROUP_BY = (
     "model",
     "service_tier",
     "context_window",
+    "speed",
     "inference_geo",
 )
 BUCKET_WIDTH = "1d"
@@ -93,13 +95,16 @@ def _next_cursor(endpoint: str, body: dict[str, Any]) -> tuple[str, Any] | None:
 
 
 def _retry_wait(response: httpx.Response | None) -> float:
+    """Seconds to wait before the next attempt: `Retry-After` as sent, or 60 when it is absent or not a number >= 0."""
     if response is not None:
         value = response.headers.get("Retry-After")
         if value is not None:
             try:
-                return max(float(value), 0.0)
+                seconds = float(value)
             except ValueError:
-                pass
+                seconds = -1.0
+            if math.isfinite(seconds) and seconds >= 0:
+                return seconds
     return float(DEFAULT_WAIT_SECONDS)
 
 
@@ -158,13 +163,13 @@ class AnthropicClient:
         self._http.close()
 
     def _get_page(self, path: str, params: dict[str, Any]) -> dict[str, Any]:
-        """One page, re-attempted up to MAX_RETRIES times for HTTP 429, HTTP 5xx and network errors."""
+        """One page, re-attempted up to MAX_RETRIES times for HTTP 429, HTTP 5xx and any httpx error."""
         for attempt in range(MAX_RETRIES + 1):
             response: httpx.Response | None = None
             cause: Exception | None = None
             try:
                 response = self._http.get(path, params=params)
-            except httpx.TransportError as exc:
+            except httpx.HTTPError as exc:
                 cause = exc
             if response is not None and response.is_success:
                 return _json_object(path, response)
@@ -181,10 +186,16 @@ class AnthropicClient:
         first = request_params(endpoint, start, end)
         params = dict(first)
         pages: list[dict[str, Any]] = []
+        cursors: set[str] = set()
         while True:
             body = self._get_page(endpoint, params)
             pages.append(body)
             cursor = _next_cursor(endpoint, body)
             if cursor is None:
                 return Fetched(endpoint, first, pages)
+            if str(cursor[1]) in cursors:
+                raise RunError(
+                    ANTHROPIC_UNAVAILABLE, f"GET {endpoint} repeated the {cursor[0]} cursor of an earlier page"
+                )
+            cursors.add(str(cursor[1]))
             params = {**first, cursor[0]: cursor[1]}

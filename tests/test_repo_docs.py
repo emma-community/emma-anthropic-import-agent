@@ -61,15 +61,17 @@ def test_req_2162_02_readme_deployment_order() -> None:
     assert "see emma documentation" in _section(README, "emma application")
 
 
-def test_req_2162_03_security_and_codeowners() -> None:
+def test_req_2162_03_security_policy() -> None:
     security = (REPO / "SECURITY.md").read_text(encoding="utf-8")
     assert "GitHub private vulnerability reporting" in _section(security, "Reporting a vulnerability")
     assert "@" not in security
-    codeowners = (REPO / ".github" / "CODEOWNERS").read_text(encoding="utf-8").splitlines()
-    assert codeowners == [
-        "* @emma-community/data-team",
-        "/.github/ @emma-community/data-team @emma-community/information-security",
-    ]
+
+
+def test_req_2162_03_codeowners_exact_line() -> None:
+    codeowners = (REPO / ".github" / "CODEOWNERS").read_text(encoding="utf-8")
+    assert codeowners == "* @anton-emma @gcherkasov @alexeyvromanov @barte1by @dshimanskiy\n"
+    assert "/.github/" not in codeowners
+    assert "@emma-community/" not in codeowners
 
 
 def test_req_2162_03_kubernetes_secret_is_passed_as_env() -> None:

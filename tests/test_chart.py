@@ -25,17 +25,21 @@ REQUIRED = {
 }
 
 
-def helm(command: str, overrides: dict[str, str] | None = None, drop: tuple[str, ...] = ()) -> ToolResult:
+def helm(
+    command: str, overrides: dict[str, str] | None = None, drop: tuple[str, ...] = (), release: str = "release"
+) -> ToolResult:
     values = {key: value for key, value in {**REQUIRED, **(overrides or {})}.items() if key not in drop}
-    arguments = [command, "release", "/chart"] if command == "template" else [command, "/chart"]
+    arguments = [command, release, "/chart"] if command == "template" else [command, "/chart"]
     for key, value in values.items():
         arguments += ["--set-string", f"{key}={value}"]
     files: dict[str, Path | bytes] = {"/chart": CHART}
     return run_tool(HELM_IMAGE, arguments, files=files)
 
 
-def render(overrides: dict[str, str] | None = None, drop: tuple[str, ...] = ()) -> list[dict[str, Any]]:
-    result = helm("template", overrides, drop)
+def render(
+    overrides: dict[str, str] | None = None, drop: tuple[str, ...] = (), release: str = "release"
+) -> list[dict[str, Any]]:
+    result = helm("template", overrides, drop, release)
     assert result.exit_code == 0, result.stderr
     return [document for document in yaml.safe_load_all(result.stdout) if document]
 
@@ -79,7 +83,7 @@ def test_req_2162_10_render_defaults(docker_daemon: None) -> None:
     assert 0 <= int(minute) <= 59
     assert 0 <= int(hour) <= 5
     job = _kind(documents, "Job")[0]
-    assert job["metadata"]["annotations"]["helm.sh/hook"] == "post-install"
+    assert re.fullmatch(r"release-first-run-[0-9a-f]{8}", job["metadata"]["name"])
     for container in (_cron_container(documents), job["spec"]["template"]["spec"]["containers"][0]):
         assert container["args"] == ["run"]
         assert container["image"] == f"ghcr.io/emma-community/emma-anthropic-import-agent:1.0.0@{DIGEST}"
@@ -186,7 +190,7 @@ def test_req_2162_14_render_refetch_job(docker_daemon: None) -> None:
     documents = render({"refetch.enabled": "true", "refetch.from": "2026-01-01"})
     jobs = _kind(documents, "Job")
     assert len(jobs) == 2
-    refetch = next(job for job in jobs if "helm.sh/hook" not in job["metadata"].get("annotations", {}))
+    refetch = next(job for job in jobs if job["metadata"]["name"] == "release-refetch-2026-01-01")
     assert refetch["spec"]["template"]["spec"]["containers"][0]["args"] == ["refetch", "--from", "2026-01-01"]
     missing = helm("template", {"refetch.enabled": "true"})
     assert missing.exit_code != 0
@@ -244,3 +248,89 @@ def test_req_2162_10_chart_env_covers_readme_variables() -> None:
     missing = {name for name in variables if name not in templates}
     assert missing == {"AGENT_KEY_FILE"}
     assert "AGENT_KEY_FILE" in readme
+
+
+def _pod_templates(documents: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    templates = {
+        cron["metadata"]["name"]: cron["spec"]["jobTemplate"]["spec"]["template"]
+        for cron in _kind(documents, "CronJob")
+    }
+    templates |= {job["metadata"]["name"]: job["spec"]["template"] for job in _kind(documents, "Job")}
+    return templates
+
+
+@pytest.mark.integration
+def test_req_2162_10_first_run_is_an_ordinary_job(docker_daemon: None) -> None:
+    documents = render()
+    [job] = _kind(documents, "Job")
+    assert re.fullmatch(r"release-first-run-[0-9a-f]{8}", job["metadata"]["name"])
+    assert job["spec"]["backoffLimit"] == 2
+    assert job["spec"]["ttlSecondsAfterFinished"] == 3600
+    [changed] = _kind(render({"firstRun.ttlSecondsAfterFinished": "600"}), "Job")
+    assert changed["spec"]["ttlSecondsAfterFinished"] == 600
+    for document in documents:
+        annotations = document["metadata"].get("annotations") or {}
+        assert not [name for name in annotations if name.startswith("helm.sh/hook")], document["metadata"]["name"]
+    cron = _kind(documents, "CronJob")[0]
+    assert cron["spec"]["jobTemplate"]["spec"]["backoffLimit"] == 0
+    assert "ttlSecondsAfterFinished" not in cron["spec"]["jobTemplate"]["spec"]
+    assert job["spec"]["template"]["spec"]["containers"][0]["args"] == ["run"]
+
+
+@pytest.mark.integration
+def test_req_2162_10_pod_labels_and_annotations_on_every_pod(docker_daemon: None) -> None:
+    defaults = _pod_templates(render({"refetch.enabled": "true", "refetch.from": "2026-01-01"}))
+    for name, template in defaults.items():
+        assert "annotations" not in template["metadata"], name
+        assert "azure.workload.identity/use" not in template["metadata"]["labels"], name
+    documents = render(
+        {
+            "refetch.enabled": "true",
+            "refetch.from": "2026-01-01",
+            "podLabels.azure\\.workload\\.identity/use": "true",
+            "podAnnotations.example\\.com/team": "finops",
+        }
+    )
+    templates = _pod_templates(documents)
+    assert len(templates) == 3
+    assert {"release", "release-refetch-2026-01-01"} < set(templates)
+    for name, template in templates.items():
+        labels = template["metadata"]["labels"]
+        assert labels["azure.workload.identity/use"] == "true", name
+        assert labels["app.kubernetes.io/name"] == "emma-anthropic-import-agent", name
+        assert template["metadata"]["annotations"] == {"example.com/team": "finops"}, name
+    for document in documents:
+        if document["kind"] in ("CronJob", "Job"):
+            assert "azure.workload.identity/use" not in document["metadata"]["labels"]
+
+
+def _first_run_name(overrides: dict[str, str] | None = None, release: str = "release") -> str:
+    [job] = [
+        job for job in _kind(render(overrides, release=release), "Job") if "-first-run-" in job["metadata"]["name"]
+    ]
+    name: str = job["metadata"]["name"]
+    return name
+
+
+@pytest.mark.integration
+def test_req_2162_10_first_run_name_follows_the_pod_template(docker_daemon: None) -> None:
+    name = _first_run_name()
+    assert re.fullmatch(r"release-first-run-[0-9a-f]{8}", name)
+    assert _first_run_name() == name
+    assert _first_run_name({"refetch.enabled": "true", "refetch.from": "2026-01-01"}) == name
+    changed = [
+        _first_run_name({"image.digest": "sha256:" + "cd" * 32}),
+        _first_run_name({"agent.runTime": "03:15"}),
+        _first_run_name({"podLabels.team": "finops"}),
+    ]
+    assert len({name, *changed}) == 4
+    for other in changed:
+        assert re.fullmatch(r"release-first-run-[0-9a-f]{8}", other)
+
+
+@pytest.mark.integration
+def test_req_2162_10_first_run_name_fits_with_a_long_release_name(docker_daemon: None) -> None:
+    release = "r" * 53
+    name = _first_run_name(release=release)
+    assert len(name) <= 63
+    assert re.fullmatch(r"r{44}-first-run-[0-9a-f]{8}", name)

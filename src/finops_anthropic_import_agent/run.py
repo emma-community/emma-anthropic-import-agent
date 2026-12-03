@@ -10,8 +10,13 @@ from datetime import UTC, date, datetime
 
 from finops_anthropic_import_agent.anthropic import BASE_URL, ENDPOINTS, ME, AnthropicClient, Fetched
 from finops_anthropic_import_agent.config import AgentConfig
-from finops_anthropic_import_agent.errors import ANTHROPIC_REQUEST_FAILED, BucketError, RunError
-from finops_anthropic_import_agent.masking import SecretValue, install_log_masking
+from finops_anthropic_import_agent.errors import (
+    ANTHROPIC_REQUEST_FAILED,
+    ANTHROPIC_UNAVAILABLE,
+    BucketError,
+    RunError,
+)
+from finops_anthropic_import_agent.masking import SecretValue, install_log_masking, mask
 from finops_anthropic_import_agent.planner import Period, parse_file_name, plan_refetch, plan_run
 from finops_anthropic_import_agent.secrets import read_key
 from finops_anthropic_import_agent.storage import STATUS_PATH, Storage, StoredObject
@@ -188,6 +193,9 @@ def run_once(
     except RunError as exc:
         logger.exception("run failed: %s", exc.code)
         run.fail(exc)
+    except Exception as exc:  # an unexpected failure is still reported in status/agent.json
+        logger.exception("run failed: unexpected %s", type(exc).__name__)
+        run.fail(RunError(ANTHROPIC_UNAVAILABLE, f"run failed: {type(exc).__name__}: {mask(str(exc))[:200]}"))
     if run.organization_id is None and files:
         run.carried_organization(files)
     run.write_status(started, files)

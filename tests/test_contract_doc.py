@@ -175,3 +175,10 @@ def test_req_2162_04_run_file_negative_rows() -> None:
         validator = Draft202012Validator(schema)
         with pytest.raises(ValidationError):
             validator.validate(document)
+
+
+def test_req_2162_22_unavailable_covers_unreadable_response_and_unexpected_failure() -> None:
+    assert (
+        "| `ANTHROPIC_UNAVAILABLE` | Transient | HTTP 5xx or network error after the re-attempts. It also covers a "
+        "response the agent cannot read and an unexpected agent failure. | — |"
+    ) in DOC
