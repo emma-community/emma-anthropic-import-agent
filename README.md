@@ -208,7 +208,7 @@ The host that installs the agent, not the running agent, also connects to:
 ## System requirements
 
 1. CPU: 1 vCPU.
-2. Memory: 512 MiB. A run holds the responses of one period in memory before it writes the file.
+2. Memory: 512 MiB. A run holds one response page at a time; the console file being written stays in memory up to 16 MiB and moves to a temporary file beyond that (item 3).
 3. Disk: no persistent disk. The agent writes locally the key file created by `set-key` and, for a console file larger than 16 MiB, a temporary file in `/tmp` (or `TMPDIR`) that it deletes after the upload. With a read-only root filesystem, `/tmp` needs a writable mount: the Helm chart mounts an `emptyDir`, the AWS VM a `tmpfs` of 512 MiB; for a `docker run` with `--read-only`, add `--tmpfs /tmp:rw,noexec,nosuid,size=512m`.
 4. Network: outbound HTTPS (port 443) to the destinations above. No inbound connection.
 5. Runtime: the container image (Python 3.14 on Alpine, runs as a non-root user), or Python 3.14 with `pip install .`.
