@@ -1,0 +1,35 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Anthropic Console agent status file, contract v1",
+  "description": "status/agent.json. Reader schema for major version 1: a minor version only adds properties, so unknown properties are accepted.",
+  "type": "object",
+  "required": ["contractVersion", "agentVersion", "organizationId", "organizationName", "backfillStartDate", "keyCheck", "lastRunAt", "lastSuccessAt", "lastError"],
+  "properties": {
+    "contractVersion": {"type": "string", "pattern": "^1\\.\\d+$"},
+    "agentVersion": {"type": "string", "pattern": "^\\d+\\.\\d+\\.\\d+$"},
+    "organizationId": {"type": ["string", "null"]},
+    "organizationName": {"type": ["string", "null"]},
+    "backfillStartDate": {"type": "string", "pattern": "^\\d{4}-\\d{2}-\\d{2}$"},
+    "keyCheck": {"enum": ["OK", "REJECTED", "NOT_CHECKED"]},
+    "lastRunAt": {"type": "string", "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}Z$"},
+    "lastSuccessAt": {"type": ["string", "null"], "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}Z$"},
+    "lastError": {
+      "type": ["object", "null"],
+      "required": ["code", "message", "at"],
+      "properties": {
+        "code": {
+          "enum": [
+            "ANTHROPIC_KEY_REJECTED",
+            "ANTHROPIC_PERMISSION_DENIED",
+            "ANTHROPIC_REQUEST_FAILED",
+            "ANTHROPIC_UNAVAILABLE",
+            "ANTHROPIC_RATE_LIMITED",
+            "BUCKET_WRITE_FAILED"
+          ]
+        },
+        "message": {"type": "string"},
+        "at": {"type": "string", "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}Z$"}
+      }
+    }
+  }
+}

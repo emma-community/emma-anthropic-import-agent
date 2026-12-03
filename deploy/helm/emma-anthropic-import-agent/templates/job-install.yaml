@@ -1,0 +1,17 @@
+{{- /* The name carries a hash of the pod template: a Job's template cannot be changed, so an upgrade that changes it creates a new Job. */ -}}
+{{- $podMetadata := include "agent.podMetadata" . -}}
+{{- $podSpec := include "agent.podSpec" (dict "root" . "args" (list "run")) -}}
+{{- $hash := sha256sum (printf "%s\n%s" $podMetadata $podSpec) | trunc 8 -}}
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ include "agent.fullname" . | trunc 44 | trimSuffix "-" }}-first-run-{{ $hash }}
+  labels:
+    {{- include "agent.labels" . | nindent 4 }}
+spec:
+  backoffLimit: 2
+  template:
+    metadata:
+      {{- $podMetadata | nindent 6 }}
+    spec:
+      {{- $podSpec | nindent 6 }}

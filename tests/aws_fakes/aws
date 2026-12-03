@@ -1,0 +1,53 @@
+#!/usr/bin/env bash
+# Fake AWS CLI for tests: records every call and answers the few queries the template makes.
+log="${FAKE_AWS_LOG:-/dev/null}"
+for arg in "$@"; do
+  printf '%s\x1f' "$arg" >>"$log"
+done
+printf '\x1e' >>"$log"
+
+# A secret given as file://path is recorded with its mode and content at the time of the call.
+prev=""
+for arg in "$@"; do
+  if [[ $prev == "--secret-string" && $arg == file://* ]]; then
+    path="${arg#file://}"
+    printf '%s\t%s\t%s\n' "$path" "$(stat -c '%a' "$path")" "$(awk 'BEGIN { ORS = "\\n" } 1' "$path")" >>"${FAKE_SECRET_LOG:-/dev/null}"
+  fi
+  prev="$arg"
+done
+
+user=""
+name=""
+instance_type=""
+prev=""
+for arg in "$@"; do
+  [[ $prev == "--user-name" ]] && user="$arg"
+  [[ $prev == "--instance-types" ]] && instance_type="$arg"
+  [[ $prev == "--secret-id" || $prev == "--name" ]] && name="$arg"
+  prev="$arg"
+done
+
+case "$1 $2" in
+"iam create-access-key")
+  if [[ $user == *-agent ]]; then
+    printf 'AKIAAGENT\tagent-secret-test-456\n'
+  else
+    printf 'AKIAEMMA\temma-secret-test-789\n'
+  fi
+  ;;
+"secretsmanager describe-secret") echo "arn:aws:secretsmanager:eu-central-1:123456789012:secret:${name}-AbCdEf" ;;
+"secretsmanager get-secret-value") printf 'AGENT_BUCKET_ACCESS_KEY_ID=AKIAAGENT\nAGENT_BUCKET_SECRET_ACCESS_KEY=agent-secret-test-456\n' ;;
+"ec2 describe-instance-types")
+  case "$instance_type" in
+  t4g.* | m7g.*) echo "arm64" ;;
+  t2.*) printf 'i386\tx86_64\n' ;;
+  *) echo "x86_64" ;;
+  esac
+  ;;
+"ec2 describe-vpcs") echo "vpc-123" ;;
+"ec2 describe-subnets") echo "vpc-456" ;;
+"ec2 create-security-group") echo "sg-123" ;;
+"ssm get-parameter") echo "ami-123" ;;
+"ec2 run-instances") echo "i-123" ;;
+esac
+exit 0

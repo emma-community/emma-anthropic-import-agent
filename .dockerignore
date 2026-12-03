@@ -1,0 +1,13 @@
+.git
+.venv
+.idea
+tests
+spec
+**/__pycache__
+.pytest_cache
+.mypy_cache
+.ruff_cache
+task-*.md
+deploy
+docs
+.github

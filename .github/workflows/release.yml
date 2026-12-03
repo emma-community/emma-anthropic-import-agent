@@ -1,0 +1,180 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+env:
+  IMAGE: ghcr.io/emma-community/emma-anthropic-import-agent
+  CHART_REPOSITORY: ghcr.io/emma-community/charts
+  CHART_NAME: emma-anthropic-import-agent
+  SIGNER_ISSUER: https://token.actions.githubusercontent.com
+
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7
+
+      - name: Checks and tests
+        env:
+          REQUIRE_DOCKER: "1"
+        run: |
+          uv sync --frozen
+          uv run ruff check .
+          uv run ruff format --check .
+          uv run mypy
+          uv run pytest -rs
+
+  release:
+    needs: checks
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      packages: write
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Version from the tag
+        id: version
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+
+      - name: Tag matches pyproject.toml
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          project_version="$(sed -n 's/^version = "\(.*\)"$/\1/p' pyproject.toml | head -n 1)"
+          if [ "$project_version" != "$VERSION" ]; then
+            echo "tag ${VERSION} differs from pyproject.toml version ${project_version}" >&2
+            exit 1
+          fi
+
+      - name: Changelog has the version
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          if ! grep -q "^## ${VERSION} " CHANGELOG.md; then
+            echo "CHANGELOG.md has no section for ${VERSION}" >&2
+            exit 1
+          fi
+          awk -v v="## ${VERSION} " 'index($0, v) == 1 {on = 1; next} /^## / {on = 0} on' CHANGELOG.md > release-notes.md
+
+      - uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3
+
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - uses: sigstore/cosign-installer@d58896d6a1865668819e1d91763c7751a165e159 # v3.9.2
+
+      - name: Build and push the image
+        id: build
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ env.IMAGE }}:${{ steps.version.outputs.version }}
+
+      - name: Sign the image
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: cosign sign --yes "${IMAGE}@${DIGEST}"
+
+      - name: Package and push the chart
+        id: chart
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -o pipefail
+          chart_dir="deploy/helm/${CHART_NAME}"
+          if ! printf '%s' "${DIGEST}" | grep -Eqx 'sha256:[0-9a-f]{64}'; then
+            echo "the build step returned no image digest: '${DIGEST}'" >&2
+            exit 1
+          fi
+          sed -i "s|^  digest: .*|  digest: \"${DIGEST}\"|" "${chart_dir}/values.yaml"
+          if [ "$(grep -c '^  digest: ' "${chart_dir}/values.yaml")" != 1 ] \
+            || ! grep -qxF "  digest: \"${DIGEST}\"" "${chart_dir}/values.yaml"; then
+            echo "values.yaml does not hold the image digest ${DIGEST}" >&2
+            exit 1
+          fi
+          sed -i "s|^  tag: .*|  tag: \"${VERSION}\"|" "${chart_dir}/values.yaml"
+          helm lint "${chart_dir}"
+          helm package "${chart_dir}" --version "${VERSION}" --app-version "${VERSION}" --destination dist
+          helm template release "dist/${CHART_NAME}-${VERSION}.tgz" \
+            --set agent.backfillStartDate=2026-01-01 --set agent.key.existingSecret=check \
+            --set agent.bucket.existingSecret=check --set agent.bucket.name=check \
+            --set agent.bucket.endpointUrl=https://s3.us-east-1.amazonaws.com >rendered.yaml
+          images="$(sed -n 's/^ *image: //p' rendered.yaml | sort -u)"
+          if [ "${images}" != "\"${IMAGE}:${VERSION}@${DIGEST}\"" ]; then
+            echo "the packaged chart renders ${images}, not ${IMAGE}:${VERSION}@${DIGEST}" >&2
+            exit 1
+          fi
+          echo "${GITHUB_TOKEN}" | helm registry login ghcr.io --username "${GITHUB_ACTOR}" --password-stdin
+          helm push "dist/${CHART_NAME}-${VERSION}.tgz" "oci://${CHART_REPOSITORY}" 2>&1 | tee push.log
+          echo "digest=$(sed -n 's/^Digest: //p' push.log)" >> "$GITHUB_OUTPUT"
+
+      - name: Sign the chart
+        env:
+          DIGEST: ${{ steps.chart.outputs.digest }}
+        run: cosign sign --yes "${CHART_REPOSITORY}/${CHART_NAME}@${DIGEST}"
+
+      - name: Verify the signatures
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+          CHART_DIGEST: ${{ steps.chart.outputs.digest }}
+        run: |
+          identity="https://github.com/emma-community/emma-anthropic-import-agent/.github/workflows/release.yml@refs/tags/v${VERSION}"
+          cosign verify --certificate-identity "${identity}" --certificate-oidc-issuer "${SIGNER_ISSUER}" "${IMAGE}@${DIGEST}"
+          cosign verify --certificate-identity "${identity}" --certificate-oidc-issuer "${SIGNER_ISSUER}" \
+            "${CHART_REPOSITORY}/${CHART_NAME}@${CHART_DIGEST}"
+
+      - name: GitHub release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ steps.version.outputs.version }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+          CHART_DIGEST: ${{ steps.chart.outputs.digest }}
+        run: |
+          identity="https://github.com/${GITHUB_REPOSITORY}/.github/workflows/release.yml@refs/tags/v${VERSION}"
+          {
+            cat release-notes.md
+            echo
+            echo "## Image"
+            echo
+            echo "\`${IMAGE}:${VERSION}@${DIGEST}\`"
+            echo
+            echo "\`\`\`"
+            echo "cosign verify --certificate-identity ${identity} --certificate-oidc-issuer ${SIGNER_ISSUER} ${IMAGE}@${DIGEST}"
+            echo "\`\`\`"
+            echo
+            echo "## Helm chart"
+            echo
+            echo "\`oci://${CHART_REPOSITORY}/${CHART_NAME}:${VERSION}\` (digest \`${CHART_DIGEST}\`)"
+            echo
+            echo "\`\`\`"
+            echo "cosign verify --certificate-identity ${identity} --certificate-oidc-issuer ${SIGNER_ISSUER} ${CHART_REPOSITORY}/${CHART_NAME}@${CHART_DIGEST}"
+            echo "\`\`\`"
+          } > github-release.md
+          gh release create "v${VERSION}" --title "v${VERSION}" --notes-file github-release.md

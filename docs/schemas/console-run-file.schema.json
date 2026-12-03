@@ -1,0 +1,46 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Anthropic Console run file, contract v1",
+  "description": "console/raw/<YYYY-MM>/<start>_<end>_<fetchedAt>.json[.gz]. Reader schema for major version 1: a minor version only adds properties, so unknown properties are accepted.",
+  "type": "object",
+  "required": ["contractVersion", "agentVersion", "organizationId", "fetchedAt", "period", "kind", "backfillComplete", "requests"],
+  "properties": {
+    "contractVersion": {"type": "string", "pattern": "^1\\.\\d+$"},
+    "agentVersion": {"type": "string", "pattern": "^\\d+\\.\\d+\\.\\d+$"},
+    "organizationId": {"type": "string", "minLength": 1},
+    "fetchedAt": {"type": "string", "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}Z$"},
+    "period": {
+      "type": "object",
+      "required": ["start", "end"],
+      "properties": {
+        "start": {"type": "string", "pattern": "^\\d{4}-\\d{2}-\\d{2}$"},
+        "end": {"type": "string", "pattern": "^\\d{4}-\\d{2}-\\d{2}$"}
+      }
+    },
+    "kind": {"enum": ["BACKFILL", "REIMPORT"]},
+    "backfillComplete": {"type": "boolean"},
+    "requests": {
+      "type": "array",
+      "minItems": 6,
+      "maxItems": 6,
+      "items": {
+        "type": "object",
+        "required": ["endpoint", "params", "pages"],
+        "properties": {
+          "endpoint": {
+            "enum": [
+              "/v1/organizations/cost_report",
+              "/v1/organizations/usage_report/messages",
+              "/v1/organizations/users",
+              "/v1/organizations/api_keys",
+              "/v1/organizations/me",
+              "/v1/organizations/workspaces"
+            ]
+          },
+          "params": {"type": "object"},
+          "pages": {"type": "array", "items": {"type": "object"}}
+        }
+      }
+    }
+  }
+}

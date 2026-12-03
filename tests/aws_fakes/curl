@@ -1,0 +1,3 @@
+#!/usr/bin/env bash
+# Fake curl for tests: records the call and downloads nothing.
+echo "curl $*" >>"${FAKE_LOG:-/dev/null}"
