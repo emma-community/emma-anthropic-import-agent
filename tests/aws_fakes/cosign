@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+# Fake cosign for tests: records the call and exits with FAKE_COSIGN_EXIT.
+echo "cosign $*" >>"${FAKE_LOG:-/dev/null}"
+[[ ${FAKE_COSIGN_EXIT:-0} -eq 0 ]] || echo "no signatures found" >&2
+exit "${FAKE_COSIGN_EXIT:-0}"

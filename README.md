@@ -10,6 +10,103 @@ The agent takes no instructions from emma and never calls emma. Every day it rea
 3. Periods: the first run backfills from the backfill start date to yesterday, one calendar month per file, oldest month first. A run finds finished months by listing `console/raw/` (file names only); there is no other checkpoint. An interrupted backfill resumes from the first missing month and continues as `BACKFILL` files up to yesterday, even inside the re-import window; it counts as finished once a file ends on the day before its own fetch date. After that, every run writes the 30 days ending yesterday as one `REIMPORT` file, and first backfills any month missing before that window. The last `BACKFILL` file of a run has `backfillComplete` true.
 4. The agent reads and lists only `console/`, writes only `console/raw/` files and `status/agent.json`, and never deletes.
 
+## Versions and signatures
+
+Every release is a version tag `vX.Y.Z` with a changelog entry in [CHANGELOG.md](CHANGELOG.md). The release workflow publishes the image `ghcr.io/emma-community/emma-anthropic-import-agent` under the exact version tag and the Helm chart `oci://ghcr.io/emma-community/charts/emma-anthropic-import-agent` (chart version = agent version), signs both with cosign (keyless, GitHub Actions identity) and lists the image digest and the verification commands in the GitHub release notes. There is no `latest` tag and no floating `1` or `1.0` tag.
+
+Install an exact version and digest, `1.0.0@sha256:<digest>`; take the digest from the release notes of that version. Verify the signature before the first install of a version:
+
+```
+cosign verify \
+  --certificate-identity https://github.com/emma-community/emma-anthropic-import-agent/.github/workflows/release.yml@refs/tags/v1.0.0 \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+  ghcr.io/emma-community/emma-anthropic-import-agent@sha256:<digest>
+```
+
+The Helm chart is signed the same way; verify it with the digest from the release notes:
+
+```
+cosign verify \
+  --certificate-identity https://github.com/emma-community/emma-anthropic-import-agent/.github/workflows/release.yml@refs/tags/v1.0.0 \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+  ghcr.io/emma-community/charts/emma-anthropic-import-agent@sha256:<chart digest>
+```
+
+The certificate identity names the version tag, so use the tag of the version you install.
+
+## Install
+
+The deployment ways, in this order:
+
+### emma application
+
+If you install the agent from the emma application catalog, see emma documentation.
+
+### AWS template
+
+[`deploy/aws/install.sh`](deploy/aws/install.sh) runs AWS CLI v2 commands (AWS CloudShell or any bash with AWS CLI v2 and permission to create these resources) that create, in your account and the region you choose:
+
+1. An S3 bucket with all four public-access-block settings on.
+2. Two IAM users with inline policies scoped to the path prefix: the agent access key (list, read and write `console/`, write `status/agent.json`, no delete) and emma's read-only access key (list and read `console/` and `status/`, no write, no delete).
+3. Two secrets in AWS Secrets Manager: the Admin API key and the agent access key. The keys are read without echo and passed to the AWS CLI through files that are removed at exit; they never appear on a command line.
+4. An IAM role for the VM that may read exactly those two secrets (`secretsmanager:GetSecretValue`) and nothing else, no S3 rights.
+5. A VM (Amazon Linux 2023, `t3.micro`) with IMDSv2 required (hop limit 2, so the container reaches it) and no inbound rule. On first boot the VM installs `docker` and `cosign` (pinned version, SHA-256 checked), fetches the agent access key into a root-only file, runs `cosign verify` on the pinned digest and starts the agent with `serve` only when the signature verifies. When the check fails the agent is not started and the reason is written to the VM console log.
+6. The values for the connect form in emma, printed at the end: Endpoint URL, Region, Virtual-hosted-style addressing, Bucket name, Path prefix, Access Key ID and Secret Access Key (emma's read-only key; shown once).
+
+```
+git clone --branch v1.0.0 https://github.com/emma-community/emma-anthropic-import-agent.git
+cd emma-anthropic-import-agent
+AWS_REGION=eu-central-1 BUCKET_NAME=my-emma-agent-bucket AGENT_BACKFILL_START_DATE=2026-01-01 \
+  AGENT_IMAGE_DIGEST=sha256:<digest> deploy/aws/install.sh
+```
+
+The script asks for the Admin API key. Optional variables: `AGENT_BUCKET_PREFIX`, `BUCKET_ENDPOINT_URL`, `NAME_PREFIX` (default `emma-anthropic-agent`), `INSTANCE_TYPE` (default `t3.micro`), `AMI_SSM_PARAMETER`, `VPC_ID`. The VM runs the agent at start and then once a day at a per-installation minute between 00:00 and 05:59 UTC; the script does not set `AGENT_RUN_TIME`.
+
+To use an existing bucket in any S3-compatible storage with keys you created by hand, set `SKIP_BUCKET_SETUP=true` and `BUCKET_NAME`, `BUCKET_ENDPOINT_URL`. The script then creates no bucket and no user, asks for the agent access key id and secret, still creates the secrets, role and VM, and prints a note instead of emma's read-only key: create that key yourself with the rights above.
+
+The script is not re-runnable: if a step fails, delete the resources the earlier steps created (users, secrets, role, instance profile, security group) and run it again.
+
+### Helm chart
+
+Verify the chart signature (see [Versions and signatures](#versions-and-signatures)). Create a Secret with the Admin API key and a Secret with the agent bucket keys, then install; the published chart already carries the image digest of its version:
+
+```
+kubectl create secret generic anthropic-admin-key --from-literal=key="$ADMIN_API_KEY"
+kubectl create secret generic agent-bucket-keys \
+  --from-literal=accessKeyId="$AGENT_KEY_ID" --from-literal=secretAccessKey="$AGENT_KEY_SECRET"
+helm install emma-anthropic-import-agent oci://ghcr.io/emma-community/charts/emma-anthropic-import-agent --version 1.0.0 \
+  --set agent.backfillStartDate=2026-01-01 \
+  --set agent.key.existingSecret=anthropic-admin-key \
+  --set agent.bucket.existingSecret=agent-bucket-keys \
+  --set agent.bucket.endpointUrl=https://s3.eu-central-1.amazonaws.com \
+  --set agent.bucket.name=my-emma-agent-bucket
+```
+
+The chart creates a `CronJob` that runs `run` once a day (`Etc/UTC`, no overlapping runs) and a post-install `Job` that runs `run` once. The default daily minute, between 00:00 and 05:59 UTC, is derived from the endpoint URL, bucket and prefix; set `agent.runTime=HH:MM` to change it. Other key sources: `agent.key.source=aws-secrets-manager` or `azure-key-vault` with the values in [`values.yaml`](deploy/helm/emma-anthropic-import-agent/values.yaml) and the cloud's workload identity annotation on the service account. Proxy and CA bundle settings are values and unset by default. The pods run as user 10001 with a read-only root filesystem and no capabilities, and request 1 vCPU and 512 MiB. `imagePullPolicy` is `IfNotPresent`; the chart never pulls a newer image. A cluster admission policy that enforces the signature is optional and not part of the chart.
+
+### docker run
+
+Verify the image signature (see [Versions and signatures](#versions-and-signatures)). Put the settings of the [Configuration](#configuration) table in `agent.env` (mode 0600, one `NAME=value` per line), then:
+
+```
+docker run -d --name emma-anthropic-import-agent --restart unless-stopped --env-file agent.env \
+  ghcr.io/emma-community/emma-anthropic-import-agent:1.0.0@sha256:<digest> serve
+```
+
+`--restart unless-stopped` restarts the same image; it never pulls a new one.
+
+## Upgrade
+
+There is no automatic update. To upgrade, read the changelog, pick the new version and its digest from the release notes, verify the signature and change the pinned version and digest of the deployment: `helm upgrade ... --version <new version>`, a new `docker run` command, or a new VM from the AWS template with the new `AGENT_IMAGE_DIGEST`.
+
+## Re-fetch
+
+`refetch --from YYYY-MM-DD` is a one-off run that fetches every month from that date to yesterday again. Start it again if it was interrupted.
+
+1. AWS VM: connect to the VM (AWS Systems Manager Session Manager or SSH) and run the agent once with the VM's settings: `sudo docker run --rm --env-file /etc/emma-agent/agent.env --env-file /etc/emma-agent/bucket.env ghcr.io/emma-community/emma-anthropic-import-agent:1.0.0@sha256:<digest> refetch --from 2026-01-01`.
+2. Helm: `helm upgrade --reuse-values --version 1.0.0 emma-anthropic-import-agent oci://ghcr.io/emma-community/charts/emma-anthropic-import-agent --set refetch.enabled=true --set refetch.from=2026-01-01` creates a one-off `Job`. Delete the Job when it is done and upgrade again with `--set refetch.enabled=false`.
+3. `docker run`: `docker run --rm --env-file agent.env ghcr.io/emma-community/emma-anthropic-import-agent:1.0.0@sha256:<digest> refetch --from 2026-01-01`.
+
 ## Commands
 
 | Command | Effect |
@@ -19,13 +116,7 @@ The agent takes no instructions from emma and never calls emma. Every day it rea
 | `refetch --from YYYY-MM-DD` | One-off run that fetches every month from that date to yesterday again as `BACKFILL` files, whatever `console/` holds, and exits. |
 | `set-key` | Reads the Admin API key from stdin, stores it in `AGENT_KEY_FILE` with mode 0600 and starts a run. |
 
-Re-fetch with Docker (the same variables as for `serve`; the example reads the key from an environment variable):
-
-```
-docker run --rm --env-file agent.env finops-anthropic-import-agent:<version> refetch --from 2026-01-01
-```
-
-Re-fetch with the command line: `finops-anthropic-import-agent refetch --from 2026-01-01`.
+Re-fetch with the command line: `finops-anthropic-import-agent refetch --from 2026-01-01`; for each deployment way see [Re-fetch](#re-fetch).
 
 Store the key on a VM: `printf '%s' "$ADMIN_API_KEY" | finops-anthropic-import-agent set-key`.
 
@@ -35,9 +126,9 @@ All settings are environment variables, checked at start. An invalid value stops
 
 | Variable | Required | Meaning |
 |---|---|---|
-| `AGENT_KEY_SOURCE` | yes | Where the Admin API key is read from: `env`, `file`, `aws-secrets-manager` or `azure-key-vault`. A Kubernetes Secret is passed as `env` or `file`. |
+| `AGENT_KEY_SOURCE` | yes | Where the Admin API key is read from: `env`, `file`, `aws-secrets-manager` or `azure-key-vault`. A Kubernetes Secret is passed as `env`. |
 | `AGENT_KEY_ENV_VAR` | no | `env` source: name of the variable that holds the key. Default `ANTHROPIC_ADMIN_API_KEY`. |
-| `AGENT_KEY_FILE` | `file` source and `set-key` | Path of the key file. An existing file must have mode 0600 or 0400; a missing file means no key is stored. A Kubernetes Secret mounted as the key file needs `defaultMode: 0400`. |
+| `AGENT_KEY_FILE` | `file` source and `set-key` | Path of the key file. An existing file must have mode 0600 or 0400; a missing file means no key is stored. Do not mount a Kubernetes Secret as the key file: Kubernetes mounts Secret files owned by root, and with `fsGroup` they become group-readable (0440), which the agent rejects. Pass the Secret as an environment variable with `secretKeyRef`. |
 | `AGENT_KEY_AWS_SECRET_ID` | `aws-secrets-manager` | Secret id; the secret string is the key. AWS credentials come from the standard AWS credential chain. |
 | `AGENT_KEY_AWS_REGION` | `aws-secrets-manager` | Region of the secret. |
 | `AGENT_KEY_AZURE_VAULT_URL` | `azure-key-vault` | Vault URL, `https://...`. Credentials come from `DefaultAzureCredential`. |
@@ -56,13 +147,23 @@ All settings are environment variables, checked at start. An invalid value stops
 
 ## Network destinations
 
+### Running agent
+
 The agent connects only to:
 
 1. `api.anthropic.com` (HTTPS).
 2. The secret store of the chosen key source: for `aws-secrets-manager`, `secretsmanager.<region>.amazonaws.com` and the AWS credential endpoints the SDK uses (`sts.<region>.amazonaws.com`, the instance metadata service `169.254.169.254`); for `azure-key-vault`, the vault host and `login.microsoftonline.com`. The `env` and `file` sources need none.
 3. The bucket endpoint.
 
-The agent sends no telemetry, makes no update check and never calls emma. The host of the bucket endpoint is resolved once at start with the system DNS resolver for the endpoint check.
+The agent sends no telemetry, makes no update check and never calls emma. The host of the bucket endpoint is resolved once at start with the system DNS resolver for the endpoint check. The deployment artifacts in this repository add no destination to the agent.
+
+### Install-time traffic
+
+The host that installs the agent, not the running agent, also connects to:
+
+1. The container registry `ghcr.io` to pull the image and the Helm chart.
+2. The package repositories of the VM's operating system (AWS template: Amazon Linux package repositories for `docker`) and `github.com` to download `cosign` (AWS template).
+3. The Sigstore endpoints used by `cosign verify`: `tuf-repo-cdn.sigstore.dev`, `rekor.sigstore.dev`. Only the machine that runs `cosign verify` needs them.
 
 ## System requirements
 
@@ -72,9 +173,15 @@ The agent sends no telemetry, makes no update check and never calls emma. The ho
 4. Network: outbound HTTPS (port 443) to the destinations above. No inbound connection.
 5. Runtime: the container image (Python 3.14 on Alpine, runs as a non-root user), or Python 3.14 with `pip install .`.
 
+## License
+
+Apache-2.0, see [LICENSE](LICENSE). To report a vulnerability see [SECURITY.md](SECURITY.md). The bucket contract that every producer follows is [docs/bucket-contract.md](docs/bucket-contract.md).
+
 ## Tests
 
 `uv run pytest` runs every test. Unit tests need no Docker. Tests marked `integration` use Docker through Testcontainers: `tests/test_storage.py` runs the storage client against MinIO, and `tests/test_image.py` builds the image from the `Dockerfile` and runs `run` against a TLS MinIO, a fake Anthropic API and a CONNECT proxy on one Docker network. Without a Docker daemon the integration tests are skipped with the reason shown by `pytest -rs`.
+
+The deployment artifacts are tested without cloud access: `tests/test_chart.py` renders the Helm chart with `helm`, `tests/test_aws_template.py` runs `deploy/aws/install.sh` against a fake `aws` CLI, `tests/test_tools_lint.py` runs `actionlint` and `tests/test_signing.py` signs and verifies an image with a throwaway key against a local registry. Each tool runs from a container image pinned by digest.
 
 `uv run pytest -m "not integration"` runs the unit tests only.
 

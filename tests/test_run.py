@@ -53,6 +53,8 @@ def keys(storage: Storage, prefix: str = "console/raw/") -> list[str]:
 def status(storage: Storage) -> dict[str, Any]:
     document = read_json(storage, STATUS_KEY)
     jsonschema.validate(document, schemas.AGENT_STATUS)
+    jsonschema.validate(document, schemas.PUBLISHED_AGENT_STATUS)
+    assert document["agentVersion"] == schemas.PROJECT_VERSION
     return document
 
 
@@ -143,6 +145,8 @@ def test_req_2032_05_file_schema_and_six_endpoints_once(storage: Storage, clock:
     for path in paths:
         document = read_json(storage, path)
         jsonschema.validate(document, schemas.CONSOLE_FILE)
+        jsonschema.validate(document, schemas.PUBLISHED_CONSOLE_FILE)
+        assert document["agentVersion"] == schemas.PROJECT_VERSION
         assert [item["endpoint"] for item in document["requests"]] == ALL_ENDPOINTS
         assert path.endswith(".json")
 

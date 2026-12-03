@@ -1,0 +1,3 @@
+#!/usr/bin/env bash
+# Fake dnf for tests: records the call.
+echo "dnf $*" >>"${FAKE_LOG:-/dev/null}"

@@ -1,0 +1,16 @@
+{{- if .Values.refetch.enabled }}
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ include "agent.fullname" . }}-refetch-{{ required "refetch.from is required (YYYY-MM-DD)" .Values.refetch.from }}
+  labels:
+    {{- include "agent.labels" . | nindent 4 }}
+spec:
+  backoffLimit: 0
+  template:
+    metadata:
+      labels:
+        {{- include "agent.labels" . | nindent 8 }}
+    spec:
+      {{- include "agent.podSpec" (dict "root" . "args" (list "refetch" "--from" .Values.refetch.from)) | nindent 6 }}
+{{- end }}

@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+# Fake sha256sum for tests: records the call and accepts every checksum.
+echo "sha256sum $*" >>"${FAKE_LOG:-/dev/null}"
+cat >/dev/null

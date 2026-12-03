@@ -250,7 +250,7 @@ def test_req_2032_15_readme_documents_every_variable() -> None:
     assert "finops-anthropic-import-agent refetch --from" in readme
     for heading in ("## Network destinations", "## System requirements", "## Configuration"):
         assert heading in readme
-    for host in ("api.anthropic.com", "login.microsoftonline.com", "defaultMode: 0400"):
+    for host in ("api.anthropic.com", "login.microsoftonline.com"):
         assert host in readme
     assert readme.startswith("# finops-anthropic-import-agent\n")
 
@@ -263,12 +263,10 @@ def test_req_2032_15_dockerfile() -> None:
     assert users[-1] not in ("root", "0")
     assert 'ENTRYPOINT ["finops-anthropic-import-agent"]' in lines
     assert 'CMD ["serve"]' in lines
-    assert [line for line in lines if line.startswith("FROM ")] == [
-        "FROM python:3.14-alpine AS build",
-        "FROM python:3.14-alpine",
-    ]
+    base = "FROM python:3.14-alpine@sha256:5862d971d1f0ae26b258cefa4e893556b1d3aba81bd2ff30888704ad378bab67"
+    assert [line for line in lines if line.startswith("FROM ")] == [f"{base} AS build", base]
     assert "-name s3 ! -name secretsmanager ! -name sts ! -name sso ! -name sso-oidc" in dockerfile
-    final = dockerfile.rsplit("FROM python:3.14-alpine\n", 1)[1]
+    final = dockerfile.rsplit(f"{base}\n", 1)[1]
     assert "site-packages/pip*" in final
     assert "/ensurepip" in final
     assert "/usr/local/bin/pip*" in final

@@ -23,12 +23,17 @@ from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import NameOID
 from jsonschema import Draft202012Validator
 from testcontainers.core.container import DockerContainer
-from testcontainers.core.image import DockerImage
 from testcontainers.core.network import Network
 from testcontainers.core.wait_strategies import HttpWaitStrategy, LogMessageWaitStrategy
 
 from tests.helpers import ALL_ENDPOINTS, BUCKET, KEY, MINIO_IMAGE, PYTHON_IMAGE, default_body
-from tests.schemas import AGENT_STATUS, CONSOLE_FILE, ENDPOINT_ENUM
+from tests.schemas import (
+    AGENT_STATUS,
+    CONSOLE_FILE,
+    ENDPOINT_ENUM,
+    PUBLISHED_AGENT_STATUS,
+    PUBLISHED_CONSOLE_FILE,
+)
 
 pytestmark = pytest.mark.integration
 
@@ -127,12 +132,6 @@ def pki() -> Pki:
     ]
     bucket_cert, bucket_key = _server_certificate(ca_key, ca_cert, bucket_sans)
     return Pki(ca_cert.public_bytes(serialization.Encoding.PEM), anthropic_cert, anthropic_key, bucket_cert, bucket_key)
-
-
-@pytest.fixture(scope="module")
-def agent_image(docker_daemon: None) -> Iterator[str]:
-    with DockerImage(path=REPO, tag="finops-anthropic-import-agent:integration-test") as image:
-        yield str(image.tag)
 
 
 def _helper(network: Network, alias: str, script: str) -> DockerContainer:
@@ -269,9 +268,11 @@ def test_req_2032_12_image_writes_console_files_to_the_tls_bucket(success_run: R
     for name, pattern in zip(names, patterns, strict=True):
         assert pattern.match(name), name
     validator = Draft202012Validator(CONSOLE_FILE)
+    published = Draft202012Validator(PUBLISHED_CONSOLE_FILE)
     documents = [json.loads(success_run.objects[name]) for name in names]
     for document in documents:
         validator.validate(document)
+        published.validate(document)
         assert document["kind"] == "BACKFILL"
         assert document["organizationId"] == default_body("/v1/organizations/me")["id"]
         assert [item["endpoint"] for item in document["requests"]] == ENDPOINT_ENUM
@@ -281,6 +282,7 @@ def test_req_2032_12_image_writes_console_files_to_the_tls_bucket(success_run: R
 
 def test_req_2032_10_image_success_status(success_run: RunOutcome) -> None:
     Draft202012Validator(AGENT_STATUS).validate(success_run.status)
+    Draft202012Validator(PUBLISHED_AGENT_STATUS).validate(success_run.status)
     assert success_run.status["keyCheck"] == "OK"
     assert success_run.status["lastError"] is None
     assert success_run.status["organizationId"] == "org-1"
@@ -298,6 +300,7 @@ def test_req_2032_10_image_rejected_key(rejected_run: RunOutcome) -> None:
     assert rejected_run.status["keyCheck"] == "REJECTED"
     assert rejected_run.status["lastError"]["code"] == "ANTHROPIC_KEY_REJECTED"
     Draft202012Validator(AGENT_STATUS).validate(rejected_run.status)
+    Draft202012Validator(PUBLISHED_AGENT_STATUS).validate(rejected_run.status)
     assert KEY not in rejected_run.agent_logs
     assert KEY not in json.dumps(rejected_run.status)
 

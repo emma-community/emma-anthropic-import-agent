@@ -3,6 +3,8 @@ name = "finops-anthropic-import-agent"
 version = "1.0.0"
 description = "emma agent: reads the Anthropic Admin API in the customer's environment and writes raw files to the customer's S3-compatible bucket"
 readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
 requires-python = ">=3.14"
 dependencies = [
     "azure-identity>=1.19.0",
@@ -29,10 +31,12 @@ dev = [
     "mypy>=1.19.1",
     "pytest>=9.0.2",
     "pytest-cov>=6.2.0",
+    "pyyaml>=6.0.2",
     "testcontainers>=4.13.0",
     "ruff>=0.14.0",
     "types-boto3[s3]>=1.40.0",
     "types-jsonschema>=4.23.0",
+    "types-pyyaml>=6.0.12",
 ]
 
 [tool.pytest.ini_options]
@@ -49,7 +53,7 @@ target-version = "py314"
 select = ["B", "E", "F", "I", "UP", "C90", "SIM", "S", "N", "PLE", "PLW"]
 
 [tool.ruff.lint.per-file-ignores]
-"tests/**" = ["S101", "S105", "S106", "S108", "S310", "S104"]
+"tests/**" = ["S101", "S105", "S106", "S108", "S310", "S104", "S603", "S607"]
 
 [tool.mypy]
 python_version = "3.14"

@@ -1,6 +1,20 @@
 """JSON schemas of bucket-contract.md v1.0 (Console run file and Agent status file)."""
 
+import json
+import tomllib
+from pathlib import Path
 from typing import Any
+
+REPO = Path(__file__).resolve().parent.parent
+SCHEMA_DIR = REPO / "docs" / "schemas"
+PROJECT_VERSION: str = tomllib.loads((REPO / "pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
+
+
+def load_published(name: str) -> dict[str, Any]:
+    """A schema file published in docs/schemas/."""
+    document: dict[str, Any] = json.loads((SCHEMA_DIR / name).read_text(encoding="utf-8"))
+    return document
+
 
 DAY = r"^\d{4}-\d{2}-\d{2}$"
 TIMESTAMP = r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$"
@@ -101,3 +115,6 @@ AGENT_STATUS: dict[str, Any] = {
         },
     },
 }
+
+PUBLISHED_CONSOLE_FILE = load_published("console-run-file.schema.json")
+PUBLISHED_AGENT_STATUS = load_published("agent-status.schema.json")

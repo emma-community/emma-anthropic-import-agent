@@ -1,0 +1,68 @@
+image:
+  repository: ghcr.io/emma-community/emma-anthropic-import-agent
+  tag: "1.0.0"
+  # sha256 digest of the released image, "sha256:<64 hex>". The published chart has it set; a source checkout must set it.
+  digest: ""
+
+imagePullPolicy: IfNotPresent
+imagePullSecrets: []
+
+serviceAccount:
+  create: true
+  name: ""
+  # For aws-secrets-manager (IRSA) or azure-key-vault (workload identity), add the provider's annotation here.
+  annotations: {}
+
+agent:
+  # Daily run time, HH:MM UTC. Empty: a minute between 00:00 and 05:59 UTC derived from the endpoint URL, bucket and prefix.
+  runTime: ""
+  # First day to import, YYYY-MM-DD (required).
+  backfillStartDate: ""
+  key:
+    # env, aws-secrets-manager or azure-key-vault
+    source: env
+    # env source: an existing Secret that holds the Admin API key, and the key inside it.
+    existingSecret: ""
+    existingSecretKey: key
+    # env source: name of the environment variable inside the container.
+    envVar: ANTHROPIC_ADMIN_API_KEY
+    awsSecretId: ""
+    awsRegion: ""
+    azureVaultUrl: ""
+    azureSecretName: ""
+  bucket:
+    endpointUrl: ""
+    region: us-east-1
+    virtualHosted: false
+    name: ""
+    prefix: ""
+    # An existing Secret that holds the agent access key id and secret access key.
+    existingSecret: ""
+    accessKeyIdKey: accessKeyId
+    secretAccessKeyKey: secretAccessKey
+  # Path of a PEM file inside the container; mount it with extraVolumes and extraVolumeMounts.
+  caBundle: ""
+  # Unset by default.
+  proxy:
+    https: ""
+    http: ""
+    noProxy: ""
+
+resources:
+  requests:
+    cpu: "1"
+    memory: 512Mi
+  limits:
+    cpu: "1"
+    memory: 512Mi
+
+extraVolumes: []
+extraVolumeMounts: []
+nodeSelector: {}
+tolerations: []
+affinity: {}
+
+# One-off re-fetch of every month from `from` to yesterday. Delete the Job when it is done and set `enabled` back to false.
+refetch:
+  enabled: false
+  from: ""
