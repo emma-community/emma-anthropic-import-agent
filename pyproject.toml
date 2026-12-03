@@ -1,0 +1,58 @@
+[project]
+name = "finops-anthropic-import-agent"
+version = "1.0.0"
+description = "emma agent: reads the Anthropic Admin API in the customer's environment and writes raw files to the customer's S3-compatible bucket"
+readme = "README.md"
+requires-python = ">=3.14"
+dependencies = [
+    "azure-identity>=1.19.0",
+    "azure-keyvault-secrets>=4.9.0",
+    "boto3>=1.40.0",
+    "httpx>=0.28.1",
+]
+
+[project.scripts]
+finops-anthropic-import-agent = "finops_anthropic_import_agent.cli:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/finops_anthropic_import_agent"]
+
+[dependency-groups]
+dev = [
+    "cryptography>=44.0.0",
+    "jsonschema>=4.23.0",
+    "moto[s3,secretsmanager]>=5.0.0",
+    "mypy>=1.19.1",
+    "pytest>=9.0.2",
+    "pytest-cov>=6.2.0",
+    "testcontainers>=4.13.0",
+    "ruff>=0.14.0",
+    "types-boto3[s3]>=1.40.0",
+    "types-jsonschema>=4.23.0",
+]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
+markers = ["integration: needs a Docker daemon; skipped when none is running"]
+addopts = "--cov=src --cov-report=xml --cov-report=term-missing"
+
+[tool.ruff]
+line-length = 120
+target-version = "py314"
+
+[tool.ruff.lint]
+select = ["B", "E", "F", "I", "UP", "C90", "SIM", "S", "N", "PLE", "PLW"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["S101", "S105", "S106", "S108", "S310", "S104"]
+
+[tool.mypy]
+python_version = "3.14"
+files = ["src"]
+strict = true
+ignore_missing_imports = true
