@@ -1,0 +1,25 @@
+# Version updates every two weeks (1st and 15th, 06:00 UTC), one pull request per ecosystem.
+# A merged update reaches users only with the next signed release.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: cron
+      cronjob: "0 6 1,15 * *"
+    groups:
+      actions:
+        patterns: ["*"]
+  - package-ecosystem: docker
+    directory: /
+    schedule:
+      interval: cron
+      cronjob: "0 6 1,15 * *"
+  - package-ecosystem: uv
+    directory: /
+    schedule:
+      interval: cron
+      cronjob: "0 6 1,15 * *"
+    groups:
+      python:
+        patterns: ["*"]
