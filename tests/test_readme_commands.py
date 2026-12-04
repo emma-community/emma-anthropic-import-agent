@@ -26,7 +26,7 @@ def test_req_2162_11_docker_run_pinned() -> None:
     assert "--restart unless-stopped" in install_block
     assert install_block.rstrip().endswith("serve")
     for command in _docker_run_commands():
-        assert re.search(r"emma-anthropic-import-agent:1\.0\.0@sha256:<digest>", command), command
+        assert re.search(r"emma-anthropic-import-agent:1\.0\.1@sha256:<digest>", command), command
     assert ":latest" not in README
     first_run = README.index("docker run -")
     verify_commands = [m.start() for m in re.finditer(r"cosign verify", README)]

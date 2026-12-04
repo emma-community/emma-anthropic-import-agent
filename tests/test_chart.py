@@ -233,7 +233,7 @@ def test_req_2162_09_no_updater(docker_daemon: None) -> None:
     pods += [job["spec"]["template"]["spec"] for job in _kind(documents, "Job")]
     for pod in pods:
         assert len(pod["containers"]) == 1
-        assert re.fullmatch(r"\S+:1\.0\.0@sha256:[0-9a-f]{64}", pod["containers"][0]["image"])
+        assert re.fullmatch(r"\S+:1\.0\.1@sha256:[0-9a-f]{64}", pod["containers"][0]["image"])
         assert pod["containers"][0]["imagePullPolicy"] == "IfNotPresent"
 
 
