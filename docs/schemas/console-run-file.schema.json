@@ -41,6 +41,19 @@
           "pages": {"type": "array", "items": {"type": "object"}}
         }
       }
+    },
+    "usageDetail": {
+      "description": "Added in 1.1: usage_report/messages requests, each filtered to one combination of service_tier, context_window, speed and inference_geo.",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["endpoint", "params", "pages"],
+        "properties": {
+          "endpoint": {"const": "/v1/organizations/usage_report/messages"},
+          "params": {"type": "object"},
+          "pages": {"type": "array", "items": {"type": "object"}}
+        }
+      }
     }
   }
 }

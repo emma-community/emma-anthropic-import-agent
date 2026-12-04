@@ -13,10 +13,11 @@ from finops_anthropic_import_agent.anthropic import (
     USERS,
     WORKSPACES,
     AnthropicClient,
+    usage_detail_params,
 )
 from finops_anthropic_import_agent.errors import RunError
 from finops_anthropic_import_agent.masking import SecretValue
-from tests.helpers import ALL_ENDPOINTS, KEY, FakeAnthropic, FakeClock
+from tests.helpers import ALL_ENDPOINTS, KEY, MAX_GROUP_BY, FakeAnthropic, FakeClock
 
 START, END = date(2026, 10, 1), date(2026, 10, 31)
 
@@ -63,14 +64,52 @@ def test_req_2032_01_usage_grouping(clock: FakeClock) -> None:
     fake = FakeAnthropic()
     make(fake, clock).fetch(USAGE_REPORT, START, END)
     params = fake.requests[0].params
-    assert params["group_by[]"] == [
+    assert params["group_by[]"] == ["service_tier", "context_window", "speed", "inference_geo"]
+    assert params["bucket_width"] == ["1d"]
+
+
+def test_usage_detail_request_filters_one_combination(clock: FakeClock) -> None:
+    fake = FakeAnthropic()
+    combination = ("batch", "200k-1M", "fast", "us")
+    params = usage_detail_params(combination, START, END)
+    make(fake, clock).fetch(USAGE_REPORT, START, END, params=params)
+    [request] = fake.requests
+    assert request.params == {
+        "starting_at": ["2026-10-01T00:00:00Z"],
+        "ending_at": ["2026-11-01T00:00:00Z"],
+        "bucket_width": ["1d"],
+        "limit": ["31"],
+        "group_by[]": ["account_id", "api_key_id", "service_account_id", "workspace_id", "model"],
+        "service_tiers[]": ["batch"],
+        "context_window[]": ["200k-1M"],
+        "speeds[]": ["fast"],
+        "inference_geos[]": ["us"],
+    }
+
+
+def test_usage_requests_stay_within_five_group_by_dimensions() -> None:
+    assert len(anthropic.USAGE_SPLIT_GROUP_BY) <= MAX_GROUP_BY
+    assert len(anthropic.USAGE_DETAIL_GROUP_BY) <= MAX_GROUP_BY
+    assert set(anthropic.USAGE_SPLIT_GROUP_BY) | set(anthropic.USAGE_DETAIL_GROUP_BY) == {
+        "account_id",
         "api_key_id",
+        "service_account_id",
+        "workspace_id",
         "model",
         "service_tier",
         "context_window",
         "speed",
-    ]
-    assert params["bucket_width"] == ["1d"]
+        "inference_geo",
+    }
+
+
+def test_fake_rejects_more_than_five_group_by_dimensions(clock: FakeClock) -> None:
+    params = {**usage_detail_params(("standard", "0-200k", "standard", "global"), START, END)}
+    params["group_by[]"] = [*params["group_by[]"], "speed"]
+    with pytest.raises(RunError) as error:
+        make(FakeAnthropic(), clock).fetch(USAGE_REPORT, START, END, params=params)
+    assert error.value.code == "ANTHROPIC_REQUEST_FAILED"
+    assert "Cannot specify more than 5" in error.value.message
 
 
 def test_req_2032_01_list_endpoint_parameters(clock: FakeClock) -> None:
@@ -265,13 +304,7 @@ def test_req_2162_20_usage_grouping_has_speed_and_no_beta_header(clock: FakeCloc
     fake = FakeAnthropic()
     fetch_all(make(fake, clock))
     usage = next(item for item in fake.requests if item.path == USAGE_REPORT)
-    assert usage.params["group_by[]"] == [
-        "api_key_id",
-        "model",
-        "service_tier",
-        "context_window",
-        "speed",
-    ]
+    assert usage.params["group_by[]"] == ["service_tier", "context_window", "speed", "inference_geo"]
     assert usage.params["bucket_width"] == ["1d"]
     for item in fake.requests:
         assert not [name for name in item.headers if name.lower() == "anthropic-beta"]

@@ -1,4 +1,4 @@
-"""File names and JSON bodies of the bucket contract v1.0."""
+"""File names and JSON bodies of the bucket contract v1.1."""
 
 import json
 from datetime import UTC, datetime
@@ -8,7 +8,7 @@ from finops_anthropic_import_agent import __version__
 from finops_anthropic_import_agent.anthropic import ENDPOINTS, Fetched
 from finops_anthropic_import_agent.planner import Period
 
-CONTRACT_VERSION = "1.0"
+CONTRACT_VERSION = "1.1"
 
 KEY_OK = "OK"
 KEY_REJECTED = "REJECTED"
@@ -30,6 +30,7 @@ def build_envelope(
     organization_id: str,
     fetched_at: datetime,
     requests: dict[str, Fetched],
+    usage_detail: tuple[Fetched, ...] = (),
     endpoints: tuple[str, ...] = ENDPOINTS,
 ) -> dict[str, Any]:
     return {
@@ -44,6 +45,9 @@ def build_envelope(
             {"endpoint": endpoint, "params": requests[endpoint].params, "pages": requests[endpoint].pages}
             for endpoint in endpoints
         ],
+        "usageDetail": [
+            {"endpoint": fetched.endpoint, "params": fetched.params, "pages": fetched.pages} for fetched in usage_detail
+        ],
     }
 
 
@@ -51,14 +55,21 @@ class EnvelopeWriter:
     """Writes the console file envelope to a binary file request by request and page by page.
 
     The bytes are those of `to_bytes(build_envelope(...))` for the same input: each part is the `json.dumps` text
-    of an envelope or request object with an empty list, cut before that list's closing brackets.
+    of an envelope or request object with an empty list, cut before that list's closing brackets. The calls are
+    the `requests` items, then `start_usage_detail`, then the `usageDetail` items, then `finish`.
     """
 
     def __init__(self, out: IO[bytes], period: Period, organization_id: str, fetched_at: datetime) -> None:
         self._out = out
         self._first_request = True
         self._first_page = True
-        self._write(_open_list(build_envelope(period, organization_id, fetched_at, {}, endpoints=())))
+        envelope = build_envelope(period, organization_id, fetched_at, {}, endpoints=())
+        del envelope["usageDetail"]
+        self._write(_open_list(envelope))
+
+    def start_usage_detail(self) -> None:
+        self._write('], "usageDetail": [')
+        self._first_request = True
 
     def start_request(self, endpoint: str, params: dict[str, Any]) -> None:
         if not self._first_request:
