@@ -12,7 +12,10 @@ from finops_anthropic_import_agent.anthropic import (
     API_KEYS,
     COST_REPORT,
     ME,
+    USAGE_DETAIL_GROUP_BY,
     USAGE_REPORT,
+    USAGE_SPLIT_FILTERS,
+    USAGE_SPLIT_GROUP_BY,
     USERS,
     WORKSPACES,
     AnthropicClient,
@@ -36,8 +39,10 @@ def public_resolver(host: str, port: Any, **kwargs: Any) -> list[Any]:
 def default_body(path: str) -> dict[str, Any]:
     if path == ME:
         return {"id": "org-1", "type": "organization", "name": "Acme"}
-    if path in (COST_REPORT, USAGE_REPORT):
+    if path == COST_REPORT:
         return {"data": [{"starting_at": "2026-11-01T00:00:00Z", "results": [{"note": "ünï"}]}], "has_more": False}
+    if path == USAGE_REPORT:
+        return {"data": [{"starting_at": "2026-11-01T00:00:00Z", "results": []}], "has_more": False}
     return {"data": [{"id": "x_1", "unknown_field": {"a": [1, 2]}}], "has_more": False, "last_id": "x_1"}
 
 
@@ -50,6 +55,66 @@ class Recorded:
 
 
 Override = Callable[[httpx.Request, int], httpx.Response]
+
+USAGE_DIMENSIONS = USAGE_DETAIL_GROUP_BY + USAGE_SPLIT_GROUP_BY
+MAX_GROUP_BY = 5
+GROUP_BY_LIMIT_ERROR = {
+    "type": "error",
+    "error": {"type": "invalid_request_error", "message": "Cannot specify more than 5 `group_by[]` dimensions."},
+}
+
+
+def usage_row(day: str, tokens: int, **dimensions: str | None) -> dict[str, Any]:
+    """One usage record with all nine dimensions (unset ones null) and token counts derived from `tokens`."""
+    row: dict[str, Any] = {"day": day, **dict.fromkeys(USAGE_DIMENSIONS), **dimensions}
+    row["uncached_input_tokens"] = tokens
+    row["output_tokens"] = 2 * tokens
+    row["cache_read_input_tokens"] = 0
+    row["cache_creation"] = {"ephemeral_1h_input_tokens": 0, "ephemeral_5m_input_tokens": tokens // 2}
+    row["server_tool_use"] = {"web_search_requests": tokens % 3}
+    return row
+
+
+def usage_response(records: list[dict[str, Any]]) -> Override:
+    """Answers usage requests from `records` as the Admin API does: filters apply, rows are summed per bucket and
+    group, ungrouped dimensions are null."""
+
+    def answer(request: httpx.Request, index: int) -> httpx.Response:
+        params = request.url.params
+        group_by = params.get_list("group_by[]")
+        if len(group_by) > MAX_GROUP_BY:
+            return httpx.Response(400, json=GROUP_BY_LIMIT_ERROR)
+        selected = [
+            record
+            for record in records
+            if all(
+                record[name] in params.get_list(query) for name, query in USAGE_SPLIT_FILTERS.items() if query in params
+            )
+        ]
+        buckets: dict[str, dict[tuple[Any, ...], dict[str, Any]]] = {}
+        for record in selected:
+            group = tuple(record[name] for name in group_by)
+            rows = buckets.setdefault(record["day"], {})
+            row = rows.setdefault(group, usage_row(record["day"], 0, **dict(zip(group_by, group, strict=True))))
+            _add_tokens(row, record)
+        data = [
+            {
+                "starting_at": f"{day}T00:00:00Z",
+                "results": [{k: v for k, v in row.items() if k != "day"} for row in rows.values()],
+            }
+            for day, rows in sorted(buckets.items())
+        ]
+        return httpx.Response(200, json={"data": data, "has_more": False, "next_page": None})
+
+    return answer
+
+
+def _add_tokens(row: dict[str, Any], record: dict[str, Any]) -> None:
+    for name, value in record.items():
+        if isinstance(value, dict):
+            _add_tokens(row[name], value)
+        elif isinstance(value, int):
+            row[name] += value
 
 
 @dataclass
@@ -66,6 +131,8 @@ class FakeAnthropic:
         self.requests.append(Recorded(request.method, path, params, dict(request.headers)))
         index = self.calls.get(path, 0)
         self.calls[path] = index + 1
+        if path == USAGE_REPORT and len(params.get("group_by[]", [])) > MAX_GROUP_BY:
+            return httpx.Response(400, json=GROUP_BY_LIMIT_ERROR)
         if path in self.overrides:
             return self.overrides[path](request, index)
         return httpx.Response(200, json=default_body(path))

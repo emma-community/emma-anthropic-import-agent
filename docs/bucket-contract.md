@@ -1,4 +1,4 @@
-# Anthropic Console bucket contract — v1.0
+# Anthropic Console bucket contract — v1.1
 
 * [General rules](#general-rules)
 * [Layout](#layout)
@@ -11,7 +11,7 @@
 
 The layout and file formats of the customer bucket that every producer follows: the emma agent or the customer's own automation. emma reads only these paths, read-only.
 
-Version 1.0 defines no CSV file: the Anthropic Console layout has only the JSON paths below.
+Version 1.1 defines no CSV file: the Anthropic Console layout has only the JSON paths below.
 
 ## General rules
 
@@ -50,7 +50,7 @@ One file holds one complete run for one period: a backfill month or the 30-day r
 
 ```json
 {
-  "contractVersion": "1.0",
+  "contractVersion": "1.1",
   "agentVersion": string,              // semantic version, e.g. "1.4.0"
   "organizationId": string,            // from GET /v1/organizations/me
   "fetchedAt": string,                 // ISO 8601 timestamp
@@ -66,6 +66,13 @@ One file holds one complete run for one period: a backfill month or the 30-day r
       "params": object,                // query parameters as sent, without the Admin API key
       "pages": [ object ]              // every response body, unchanged, in page order
     }
+  ],
+  "usageDetail": [                     // added in 1.1
+    {
+      "endpoint": string,              // always /v1/organizations/usage_report/messages
+      "params": object,                // query parameters as sent, with the filters of one combination
+      "pages": [ object ]              // every response body, unchanged, in page order
+    }
   ]
 }
 ```
@@ -73,6 +80,7 @@ One file holds one complete run for one period: a backfill month or the 30-day r
 Rules:
 
 * `requests` holds each of the six endpoints exactly once; `cost_report` and `usage_report/messages` are requested with daily buckets (`bucket_width` `1d`) and `group_by[]`; `params` records them as sent.
+* `usage_report/messages` accepts at most five `group_by[]` dimensions, so usage is requested in parts. In `requests` it is grouped by `service_tier`, `context_window`, `speed` and `inference_geo`. `usageDetail` holds one request for each combination of those four values that this request returned: filtered to it with `service_tiers[]`, `context_window[]`, `speeds[]` and `inference_geos[]`, and grouped by `account_id`, `api_key_id`, `service_account_id`, `workspace_id` and `model`. A `usageDetail` row has null in the four filtered fields; their values are the filters in its `params`. Combinations do not overlap, and the file is written only when, for each day and combination, the token counts of the `usageDetail` rows add up to those of the `requests` entry.
 * The file never contains the Admin API key or any request header.
 * For overlapping files emma applies the one with the later object last-modified time; the later object name breaks a tie. `fetchedAt` is informational.
 * emma ignores a file whose `organizationId` differs from the bound organization (`FILE_SKIPPED`).
@@ -83,7 +91,7 @@ Path: `status/agent.json`. Written after every run.
 
 ```json
 {
-  "contractVersion": "1.0",
+  "contractVersion": "1.1",
   "agentVersion": string,                 // semantic version
   "organizationId": nullable(string),     // null until the first successful organization request
   "organizationName": nullable(string),
@@ -131,6 +139,11 @@ On Google Cloud Storage, replacing an object needs delete permission, so the age
 ## Compatibility
 
 The contract is backward compatible within a major version. A minor version only adds fields; it does not rename or remove a field or change its type, and a reader of major version 1 ignores the fields it does not know. A change that is not backward compatible raises the major version, and emma does not load files of another major version.
+
+| Version | Change |
+| :-- | :-- |
+| 1.0 | First version |
+| 1.1 | Console run file: `usageDetail` added; the `usage_report/messages` entry in `requests` is grouped by `service_tier`, `context_window`, `speed` and `inference_geo` only |
 
 ## JSON Schema files
 

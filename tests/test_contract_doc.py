@@ -90,7 +90,7 @@ def _status_file(**changes: Any) -> dict[str, Any]:
 
 
 def test_req_2162_04_contract_title_and_self_contained() -> None:
-    assert DOC.splitlines()[0] == "# Anthropic Console bucket contract — v1.0"
+    assert DOC.splitlines()[0] == "# Anthropic Console bucket contract — v1.1"
     assert "(draft)" not in DOC
     assert "specification.md" not in DOC
     assert "finops-analytics-docs" not in DOC
@@ -99,7 +99,7 @@ def test_req_2162_04_contract_title_and_self_contained() -> None:
 def test_req_2162_04_contract_literals() -> None:
     for literal in CONTRACT_LITERALS:
         assert literal in DOC, literal
-    assert "Version 1.0 defines no CSV file" in DOC
+    assert "Version 1.1 defines no CSV file" in DOC
     assert "emma ignores a file whose `organizationId` differs from the bound organization (`FILE_SKIPPED`)" in DOC
     agent_row = (
         "| Agent access key | List, read and write objects in `console/`; write `status/agent.json`; "
@@ -146,6 +146,24 @@ def test_req_2162_05_published_schemas_accept_the_strict_output_documents() -> N
 def test_req_2162_05_reader_schema_accepts_minor_and_unknown() -> None:
     Draft202012Validator(CONSOLE).validate(_console_file(contractVersion="1.7", addedInMinor={"a": 1}))
     Draft202012Validator(STATUS).validate(_status_file(contractVersion="1.7", addedInMinor=True))
+
+
+def test_published_schema_accepts_usage_detail_and_checks_its_endpoint() -> None:
+    detail = {"endpoint": "/v1/organizations/usage_report/messages", "params": {}, "pages": [{}]}
+    Draft202012Validator(CONSOLE).validate(_console_file(contractVersion="1.1", usageDetail=[detail]))
+    with pytest.raises(ValidationError):
+        Draft202012Validator(CONSOLE).validate(
+            _console_file(usageDetail=[{**detail, "endpoint": "/v1/organizations/cost_report"}])
+        )
+    assert CONSOLE["properties"]["usageDetail"] == {
+        **schemas.CONSOLE_FILE["properties"]["usageDetail"],
+        "description": CONSOLE["properties"]["usageDetail"]["description"],
+        "items": {
+            key: value
+            for key, value in schemas.CONSOLE_FILE["properties"]["usageDetail"]["items"].items()
+            if key != "additionalProperties"
+        },
+    }
 
 
 def test_req_2162_05_reader_schema_rejects_major_2() -> None:

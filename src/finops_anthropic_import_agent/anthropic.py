@@ -32,17 +32,17 @@ WORKSPACES = "/v1/organizations/workspaces"
 ENDPOINTS = (COST_REPORT, USAGE_REPORT, USERS, API_KEYS, ME, WORKSPACES)
 
 COST_GROUP_BY = ("workspace_id", "description")
-USAGE_GROUP_BY = (
-    "account_id",
-    "api_key_id",
-    "service_account_id",
-    "workspace_id",
-    "model",
-    "service_tier",
-    "context_window",
-    "speed",
-    "inference_geo",
-)
+# The usage report accepts at most 5 group_by[] dimensions (HTTP 400 above that). The first usage request groups by
+# USAGE_SPLIT_GROUP_BY; each combination of values it returns is requested again, filtered to that combination through
+# USAGE_SPLIT_FILTERS and grouped by USAGE_DETAIL_GROUP_BY.
+USAGE_SPLIT_GROUP_BY = ("service_tier", "context_window", "speed", "inference_geo")
+USAGE_SPLIT_FILTERS = {
+    "service_tier": "service_tiers[]",
+    "context_window": "context_window[]",
+    "speed": "speeds[]",
+    "inference_geo": "inference_geos[]",
+}
+USAGE_DETAIL_GROUP_BY = ("account_id", "api_key_id", "service_account_id", "workspace_id", "model")
 BUCKET_WIDTH = "1d"
 REPORT_LIMIT = 31
 LIST_LIMIT = 1000
@@ -60,23 +60,33 @@ class Fetched:
     pages: list[dict[str, Any]]
 
 
-def request_params(endpoint: str, start: date, end: date) -> dict[str, Any]:
-    """Query parameters of the first page of `endpoint` for the inclusive period `start`..`end`."""
-    report_range = {
+def _report_range(start: date, end: date) -> dict[str, Any]:
+    return {
         "starting_at": f"{start.isoformat()}T00:00:00Z",
         "ending_at": f"{(end + timedelta(days=1)).isoformat()}T00:00:00Z",
         "bucket_width": BUCKET_WIDTH,
         "limit": REPORT_LIMIT,
     }
+
+
+def request_params(endpoint: str, start: date, end: date) -> dict[str, Any]:
+    """Query parameters of the first page of `endpoint` for the inclusive period `start`..`end`."""
     if endpoint == COST_REPORT:
-        return {**report_range, "group_by[]": list(COST_GROUP_BY)}
+        return {**_report_range(start, end), "group_by[]": list(COST_GROUP_BY)}
     if endpoint == USAGE_REPORT:
-        return {**report_range, "group_by[]": list(USAGE_GROUP_BY)}
+        return {**_report_range(start, end), "group_by[]": list(USAGE_SPLIT_GROUP_BY)}
     if endpoint == WORKSPACES:
         return {"include_archived": "true", "limit": LIST_LIMIT}
     if endpoint in (USERS, API_KEYS):
         return {"limit": LIST_LIMIT}
     return {}
+
+
+def usage_detail_params(combination: tuple[str, ...], start: date, end: date) -> dict[str, Any]:
+    """Query parameters of the first page of the usage request filtered to one combination of USAGE_SPLIT_GROUP_BY."""
+    pairs = zip(USAGE_SPLIT_GROUP_BY, combination, strict=True)
+    filters = {USAGE_SPLIT_FILTERS[name]: [value] for name, value in pairs}
+    return {**_report_range(start, end), "group_by[]": list(USAGE_DETAIL_GROUP_BY), **filters}
 
 
 def _next_cursor(endpoint: str, body: dict[str, Any]) -> tuple[str, Any] | None:
@@ -186,15 +196,20 @@ class AnthropicClient:
         raise AssertionError("unreachable")  # pragma: no cover
 
     def fetch(
-        self, endpoint: str, start: date, end: date, on_page: Callable[[dict[str, Any]], None] | None = None
+        self,
+        endpoint: str,
+        start: date,
+        end: date,
+        on_page: Callable[[dict[str, Any]], None] | None = None,
+        params: dict[str, Any] | None = None,
     ) -> Fetched:
-        """Fetch every page of one of the six endpoints for the period.
+        """Fetch every page of one of the six endpoints for the period, with `params` in place of `request_params`.
 
         With `on_page`, each page is handed to it in order and not kept, and the result has no pages.
         """
         if endpoint not in ENDPOINTS:
             raise ValueError(f"{endpoint} is not one of the agent's requests")
-        first = request_params(endpoint, start, end)
+        first = params if params is not None else request_params(endpoint, start, end)
         params = dict(first)
         pages: list[dict[str, Any]] = []
         cursors: set[str] = set()
