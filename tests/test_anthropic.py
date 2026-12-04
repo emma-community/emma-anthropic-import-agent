@@ -64,15 +64,11 @@ def test_req_2032_01_usage_grouping(clock: FakeClock) -> None:
     make(fake, clock).fetch(USAGE_REPORT, START, END)
     params = fake.requests[0].params
     assert params["group_by[]"] == [
-        "account_id",
         "api_key_id",
-        "service_account_id",
-        "workspace_id",
         "model",
         "service_tier",
         "context_window",
         "speed",
-        "inference_geo",
     ]
     assert params["bucket_width"] == ["1d"]
 
@@ -270,15 +266,11 @@ def test_req_2162_20_usage_grouping_has_speed_and_no_beta_header(clock: FakeCloc
     fetch_all(make(fake, clock))
     usage = next(item for item in fake.requests if item.path == USAGE_REPORT)
     assert usage.params["group_by[]"] == [
-        "account_id",
         "api_key_id",
-        "service_account_id",
-        "workspace_id",
         "model",
         "service_tier",
         "context_window",
         "speed",
-        "inference_geo",
     ]
     assert usage.params["bucket_width"] == ["1d"]
     for item in fake.requests:

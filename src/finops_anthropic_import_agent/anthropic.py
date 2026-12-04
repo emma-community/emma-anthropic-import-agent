@@ -32,16 +32,14 @@ WORKSPACES = "/v1/organizations/workspaces"
 ENDPOINTS = (COST_REPORT, USAGE_REPORT, USERS, API_KEYS, ME, WORKSPACES)
 
 COST_GROUP_BY = ("workspace_id", "description")
+# The usage report accepts at most 5 group_by[] dimensions (HTTP 400 above that).
+# A key's workspace comes from /v1/organizations/api_keys, so workspace_id is not requested.
 USAGE_GROUP_BY = (
-    "account_id",
     "api_key_id",
-    "service_account_id",
-    "workspace_id",
     "model",
     "service_tier",
     "context_window",
     "speed",
-    "inference_geo",
 )
 BUCKET_WIDTH = "1d"
 REPORT_LIMIT = 31
