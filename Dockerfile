@@ -1,4 +1,4 @@
-FROM python:3.14-alpine@sha256:5862d971d1f0ae26b258cefa4e893556b1d3aba81bd2ff30888704ad378bab67 AS build
+FROM python:3.15-alpine@sha256:0f9552bb28711333da16915ec146f5e6bb44a7fdac9ced15dc17c2e0206346dd AS build
 RUN pip install --no-cache-dir uv==0.13.8
 WORKDIR /app
 COPY pyproject.toml uv.lock README.md LICENSE ./
@@ -11,7 +11,7 @@ RUN uv sync --frozen --no-dev --no-editable \
         -exec rm -rf {} + \
     && find /opt/venv -name __pycache__ -type d -prune -exec rm -rf {} +
 
-FROM python:3.14-alpine@sha256:5862d971d1f0ae26b258cefa4e893556b1d3aba81bd2ff30888704ad378bab67
+FROM python:3.15-alpine@sha256:0f9552bb28711333da16915ec146f5e6bb44a7fdac9ced15dc17c2e0206346dd
 RUN rm -rf /usr/local/lib/python3.14/site-packages/pip* /usr/local/lib/python3.14/ensurepip \
         /usr/local/lib/python3.14/idlelib /usr/local/lib/python3.14/pydoc_data \
         /usr/local/lib/python3.14/turtledemo /usr/local/lib/python3.14/tkinter \
