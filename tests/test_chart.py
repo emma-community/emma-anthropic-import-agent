@@ -107,7 +107,7 @@ def test_req_2162_10_render_defaults(docker_daemon: None) -> None:
     assert re.fullmatch(r"release-first-run-[0-9a-f]{8}", job["metadata"]["name"])
     for container in (_cron_container(documents), job["spec"]["template"]["spec"]["containers"][0]):
         assert container["args"] == ["run"]
-        assert container["image"] == f"ghcr.io/emma-community/emma-anthropic-import-agent:1.0.0@{DIGEST}"
+        assert container["image"] == f"ghcr.io/emma-community/emma-anthropic-import-agent:1.0.1@{DIGEST}"
         assert container["imagePullPolicy"] == "IfNotPresent"
         assert container["securityContext"] == {
             "allowPrivilegeEscalation": False,
@@ -396,4 +396,4 @@ def test_req_2162_10_release_name_stays_a_string(docker_daemon: None, release: s
         labels = template["metadata"]["labels"]
         assert labels["app.kubernetes.io/instance"] == release, name
         assert labels["app.kubernetes.io/managed-by"] == "Helm", name
-        assert labels["helm.sh/chart"] == "emma-anthropic-import-agent-1.0.0", name
+        assert labels["helm.sh/chart"] == "emma-anthropic-import-agent-1.0.1", name

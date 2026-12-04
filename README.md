@@ -14,11 +14,11 @@ The agent takes no instructions from emma and never calls emma. Every day it rea
 
 Every release is a version tag `vX.Y.Z` with a changelog entry in [CHANGELOG.md](CHANGELOG.md). The release workflow publishes the image `ghcr.io/emma-community/emma-anthropic-import-agent` under the exact version tag and the Helm chart `oci://ghcr.io/emma-community/charts/emma-anthropic-import-agent` (chart version = agent version), signs both with cosign (keyless, GitHub Actions identity) and lists the image digest and the verification commands in the GitHub release notes. There is no `latest` tag and no floating `1` or `1.0` tag.
 
-Install an exact version and digest, `1.0.0@sha256:<digest>`; take the digest from the release notes of that version. Verify the signature before the first install of a version:
+Install an exact version and digest, `1.0.1@sha256:<digest>`; take the digest from the release notes of that version. Verify the signature before the first install of a version:
 
 ```
 cosign verify \
-  --certificate-identity https://github.com/emma-community/emma-anthropic-import-agent/.github/workflows/release.yml@refs/tags/v1.0.0 \
+  --certificate-identity https://github.com/emma-community/emma-anthropic-import-agent/.github/workflows/release.yml@refs/tags/v1.0.1 \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com \
   ghcr.io/emma-community/emma-anthropic-import-agent@sha256:<digest>
 ```
@@ -27,7 +27,7 @@ The Helm chart is signed the same way; verify it with the digest from the releas
 
 ```
 cosign verify \
-  --certificate-identity https://github.com/emma-community/emma-anthropic-import-agent/.github/workflows/release.yml@refs/tags/v1.0.0 \
+  --certificate-identity https://github.com/emma-community/emma-anthropic-import-agent/.github/workflows/release.yml@refs/tags/v1.0.1 \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com \
   ghcr.io/emma-community/charts/emma-anthropic-import-agent@sha256:<chart digest>
 ```
@@ -54,7 +54,7 @@ If you install the agent from the emma application catalog, see emma documentati
 6. The values for the connect form in emma, printed at the end: Endpoint URL, Region, Virtual-hosted-style addressing, Bucket name, Path prefix, Access Key ID and Secret Access Key (emma's read-only key; shown once).
 
 ```
-git clone --branch v1.0.0 https://github.com/emma-community/emma-anthropic-import-agent.git
+git clone --branch v1.0.1 https://github.com/emma-community/emma-anthropic-import-agent.git
 cd emma-anthropic-import-agent
 AWS_REGION=eu-central-1 BUCKET_NAME=my-emma-agent-bucket AGENT_BACKFILL_START_DATE=2026-01-01 \
   AGENT_IMAGE_DIGEST=sha256:<digest> deploy/aws/install.sh
@@ -74,7 +74,7 @@ The VM has no inbound rule; connect with AWS Systems Manager Session Manager. Th
 docker rm -f emma-anthropic-import-agent
 docker run -d --name emma-anthropic-import-agent --restart unless-stopped --read-only \
   --tmpfs /tmp:rw,noexec,nosuid,size=512m --cap-drop ALL --security-opt no-new-privileges --env-file /etc/emma-agent/agent.env --env-file /etc/emma-agent/bucket.env \
-  ghcr.io/emma-community/emma-anthropic-import-agent:1.0.0@sha256:<digest> serve
+  ghcr.io/emma-community/emma-anthropic-import-agent:1.0.1@sha256:<digest> serve
 ```
 
 1. Upgrade: take the new version and its image digest from the release notes, run the `cosign verify` command of that version on the VM (see [Versions and signatures](#versions-and-signatures)), and recreate the container with the new version and digest in the image reference. Do not start the new image when the check fails.
@@ -96,7 +96,7 @@ fi
 
 ### Helm chart
 
-Verify the chart signature (see [Versions and signatures](#versions-and-signatures)) and install chart version 1.0.0 by the digest you verified (Helm checks a digest-only reference; with a tag in front of the digest it pulls the tag). Create a Secret with the Admin API key and a Secret with the agent bucket keys, both read from the terminal and passed on stdin, so no secret is on a command line, then install; the published chart already carries the image digest of its version. The commands are for bash:
+Verify the chart signature (see [Versions and signatures](#versions-and-signatures)) and install chart version 1.0.1 by the digest you verified (Helm checks a digest-only reference; with a tag in front of the digest it pulls the tag). Create a Secret with the Admin API key and a Secret with the agent bucket keys, both read from the terminal and passed on stdin, so no secret is on a command line, then install; the published chart already carries the image digest of its version. The commands are for bash:
 
 ```
 read -r -s -p "Anthropic Admin API key: " ADMIN_API_KEY && echo
@@ -124,7 +124,7 @@ Verify the image signature (see [Versions and signatures](#versions-and-signatur
 
 ```
 docker run -d --name emma-anthropic-import-agent --restart unless-stopped --env-file agent.env \
-  ghcr.io/emma-community/emma-anthropic-import-agent:1.0.0@sha256:<digest> serve
+  ghcr.io/emma-community/emma-anthropic-import-agent:1.0.1@sha256:<digest> serve
 ```
 
 `--restart unless-stopped` restarts the same image; it never pulls a new one.
@@ -143,9 +143,9 @@ There is no automatic update. To upgrade, read the changelog, pick the new versi
 
 A re-fetch, the first-run Job of an upgrade and the daily run can overlap and write to the same bucket and prefix. Start a re-fetch or an upgrade only when no agent run is going on: for Helm, when `kubectl get jobs -l app.kubernetes.io/instance=emma-anthropic-import-agent` shows no Job still running, and not close to the daily run time; on the AWS VM and with `docker run`, stop the agent container first (`docker stop emma-anthropic-import-agent`) and start it again when the re-fetch has ended (`docker start emma-anthropic-import-agent`, which also runs the agent once). A stopped run leaves no partial file; the next run fetches what is missing.
 
-1. AWS VM: connect to the VM with Session Manager (see [Changing the AWS VM](#changing-the-aws-vm)) and run the agent once with the VM's settings: `sudo docker run --rm --read-only --tmpfs /tmp:rw,noexec,nosuid,size=512m --cap-drop ALL --security-opt no-new-privileges --env-file /etc/emma-agent/agent.env --env-file /etc/emma-agent/bucket.env ghcr.io/emma-community/emma-anthropic-import-agent:1.0.0@sha256:<digest> refetch --from 2026-01-01`.
+1. AWS VM: connect to the VM with Session Manager (see [Changing the AWS VM](#changing-the-aws-vm)) and run the agent once with the VM's settings: `sudo docker run --rm --read-only --tmpfs /tmp:rw,noexec,nosuid,size=512m --cap-drop ALL --security-opt no-new-privileges --env-file /etc/emma-agent/agent.env --env-file /etc/emma-agent/bucket.env ghcr.io/emma-community/emma-anthropic-import-agent:1.0.1@sha256:<digest> refetch --from 2026-01-01`.
 2. Helm: `helm upgrade --reuse-values emma-anthropic-import-agent oci://ghcr.io/emma-community/charts/emma-anthropic-import-agent@sha256:<chart digest> --set refetch.enabled=true --set refetch.from=2026-01-01` creates a one-off `Job`. Delete the Job when it is done and upgrade again with `--set refetch.enabled=false`.
-3. `docker run`: `docker run --rm --env-file agent.env ghcr.io/emma-community/emma-anthropic-import-agent:1.0.0@sha256:<digest> refetch --from 2026-01-01`.
+3. `docker run`: `docker run --rm --env-file agent.env ghcr.io/emma-community/emma-anthropic-import-agent:1.0.1@sha256:<digest> refetch --from 2026-01-01`.
 
 ## Commands
 

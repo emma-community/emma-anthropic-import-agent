@@ -6,7 +6,7 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parent.parent
 README = (REPO / "README.md").read_text(encoding="utf-8")
 CHART = REPO / "deploy" / "helm" / "emma-anthropic-import-agent"
-IDENTITY = "--certificate-identity https://github.com/emma-community/emma-anthropic-import-agent/.github/workflows/release.yml@refs/tags/v1.0.0"
+IDENTITY = "--certificate-identity https://github.com/emma-community/emma-anthropic-import-agent/.github/workflows/release.yml@refs/tags/v1.0.1"
 ISSUER = "--certificate-oidc-issuer https://token.actions.githubusercontent.com"
 
 
