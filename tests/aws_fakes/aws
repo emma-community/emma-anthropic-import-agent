@@ -48,6 +48,17 @@ case "$1 $2" in
 "ec2 describe-subnets") echo "vpc-456" ;;
 "ec2 create-security-group") echo "sg-123" ;;
 "ssm get-parameter") echo "ami-123" ;;
-"ec2 run-instances") echo "i-123" ;;
+"ec2 run-instances")
+  # FAKE_RUN_INSTANCES_ERRORS: one error line per failing call, in order; the calls after them succeed.
+  count_file="${log%/*}/run-instances.count"
+  count=$(($(cat "$count_file" 2>/dev/null || echo 0) + 1))
+  echo "$count" >"$count_file"
+  error="$(printf '%s' "${FAKE_RUN_INSTANCES_ERRORS:-}" | sed -n "${count}p")"
+  if [[ -n $error ]]; then
+    echo "$error" >&2
+    exit 254
+  fi
+  echo "i-123"
+  ;;
 esac
 exit 0

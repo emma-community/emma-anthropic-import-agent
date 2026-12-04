@@ -286,13 +286,24 @@ docker run -d --name emma-anthropic-import-agent --restart unless-stopped --read
 EOF
 )"
 
-aws ec2 run-instances --image-id "$ami_id" --instance-type "$INSTANCE_TYPE" --security-group-ids "$sg_id" \
+# EC2 can reject a new instance profile for some seconds after IAM reports it; only that error is retried.
+attempt=1
+until instance_id="$(aws ec2 run-instances --image-id "$ami_id" --instance-type "$INSTANCE_TYPE" --security-group-ids "$sg_id" \
   ${SUBNET_ID:+--subnet-id "$SUBNET_ID"} \
   --iam-instance-profile "Name=${role_name}" \
   --metadata-options "HttpTokens=required,HttpPutResponseHopLimit=2,HttpEndpoint=enabled" \
   --user-data "$user_data" \
   --tag-specifications "ResourceType=instance,Tags=[{Key=Name,Value=${NAME_PREFIX}}]" \
-  --query 'Instances[0].InstanceId' --output text
+  --query 'Instances[0].InstanceId' --output text 2>"$work/run-instances.err")"; do
+  if ((attempt >= 12)) || ! grep -q 'iamInstanceProfile' "$work/run-instances.err"; then
+    cat "$work/run-instances.err" >&2
+    exit 1
+  fi
+  echo "   the instance profile is not visible to EC2 yet; retrying in 5 s" >&2
+  attempt=$((attempt + 1))
+  sleep 5
+done
+echo "$instance_id"
 
 echo "6. Values for the connect form in emma" >&2
 read_only_note="Use the read-only key you created for emma, or create one with the rights in FR-4.4 and rotate it if unsure"

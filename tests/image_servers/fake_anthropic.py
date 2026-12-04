@@ -43,6 +43,7 @@ class Handler(BaseHTTPRequestHandler):
 
 
 context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+context.minimum_version = ssl.TLSVersion.TLSv1_2
 context.load_cert_chain("/certs/server.crt", "/certs/server.key")
 server = ThreadingHTTPServer(("0.0.0.0", 443), Handler)
 server.socket = context.wrap_socket(server.socket, server_side=True)

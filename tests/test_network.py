@@ -272,6 +272,7 @@ class TlsServer:
             )
         )
         self._context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        self._context.minimum_version = ssl.TLSVersion.TLSv1_2
         self._context.load_cert_chain(self.ca_path, key_path)
         self.ok = 0
         self.failed = 0

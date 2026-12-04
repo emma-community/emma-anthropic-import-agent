@@ -745,3 +745,38 @@ def test_req_2162_25_invalid_structured_value_exits_before_any_call(
     assert run.result.exit_code != 0
     assert message in run.result.stderr
     assert run.calls == []
+
+
+PROFILE_NOT_VISIBLE = (
+    "aws: [ERROR]: An error occurred (InvalidParameterValue) when calling the RunInstances operation: "
+    "Value (emma-anthropic-agent-vm) for parameter iamInstanceProfile.name is invalid. "
+    "Invalid IAM Instance Profile name"
+)
+
+
+@pytest.mark.integration
+def test_req_2162_12_run_instances_retried_until_the_profile_is_visible(docker_daemon: None) -> None:
+    run = _run_script(f"{ADMIN_KEY}\n", {**BASE_ENV, "FAKE_RUN_INSTANCES_ERRORS": f"{PROFILE_NOT_VISIBLE}\n" * 2})
+    assert run.result.exit_code == 0, run.result.stderr
+    assert len(run.find("ec2 run-instances")) == 3
+    assert run.result.stderr.count("retrying in 5 s") == 2
+    assert run.result.stdout.startswith("i-123\n")
+    assert "Access Key ID: AKIAEMMA" in run.result.stdout
+
+
+@pytest.mark.integration
+def test_req_2162_12_run_instances_other_error_not_retried(docker_daemon: None) -> None:
+    error = "aws: [ERROR]: An error occurred (UnauthorizedOperation) when calling the RunInstances operation: denied"
+    run = _run_script(f"{ADMIN_KEY}\n", {**BASE_ENV, "FAKE_RUN_INSTANCES_ERRORS": error})
+    assert run.result.exit_code == 1
+    assert len(run.find("ec2 run-instances")) == 1
+    assert error in run.result.stderr
+    assert "Access Key ID" not in run.result.stdout
+
+
+@pytest.mark.integration
+def test_req_2162_12_run_instances_gives_up_after_twelve_attempts(docker_daemon: None) -> None:
+    run = _run_script(f"{ADMIN_KEY}\n", {**BASE_ENV, "FAKE_RUN_INSTANCES_ERRORS": f"{PROFILE_NOT_VISIBLE}\n" * 20})
+    assert run.result.exit_code == 1
+    assert len(run.find("ec2 run-instances")) == 12
+    assert PROFILE_NOT_VISIBLE in run.result.stderr
