@@ -2,6 +2,11 @@
 
 Versions follow [Semantic Versioning](https://semver.org/). Every release has a section here; the release workflow fails without one.
 
+## 1.0.1 - 2026-12-04
+
+1. AWS template (`deploy/aws/install.sh`): the VM launch is retried every 5 s, at most 12 times, while EC2 does not yet see the instance profile the script has just created. Before, the script could stop at step 5 with `Invalid IAM Instance Profile name` and leave the resources of steps 1 to 4 behind.
+2. The agent, its configuration and the bucket contract (v1.0) are unchanged.
+
 ## 1.0.0 - 2026-12-03
 
 First public release of the emma agent for Anthropic Console.

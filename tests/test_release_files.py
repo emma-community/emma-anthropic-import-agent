@@ -44,7 +44,7 @@ def _step_index(steps: list[dict[str, Any]], needle: str) -> int:
 
 def test_req_2162_08_versions_agree() -> None:
     version = tomllib.loads((REPO / "pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
-    assert version == "1.0.0"
+    assert version == "1.0.1"
     changelog = (REPO / "CHANGELOG.md").read_text(encoding="utf-8")
     assert re.search(rf"^## {re.escape(version)} - \d{{4}}-\d{{2}}-\d{{2}}$", changelog, re.MULTILINE)
     chart = yaml.safe_load((CHART / "Chart.yaml").read_text(encoding="utf-8"))
@@ -118,7 +118,7 @@ def test_req_2162_07_release_notes_contain_verify_command() -> None:
     assert sign_chart["run"] == 'cosign sign --yes "${CHART_REPOSITORY}/${CHART_NAME}@${DIGEST}"'
     assert workflow["env"]["CHART_REPOSITORY"] == "ghcr.io/emma-community/charts"
     readme = (REPO / "README.md").read_text(encoding="utf-8")
-    assert f"--certificate-identity {IDENTITY}1.0.0" in readme
+    assert f"--certificate-identity {IDENTITY}1.0.1" in readme
     assert f"--certificate-oidc-issuer {ISSUER}" in readme
 
 

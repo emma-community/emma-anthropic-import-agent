@@ -2,8 +2,8 @@ apiVersion: v2
 name: emma-anthropic-import-agent
 description: "emma agent for Anthropic Console: reads the Anthropic Admin API and writes raw files to the customer's S3-compatible bucket"
 type: application
-version: 1.0.0
-appVersion: 1.0.0
+version: 1.0.1
+appVersion: 1.0.1
 home: https://github.com/emma-community/emma-anthropic-import-agent
 sources:
   - https://github.com/emma-community/emma-anthropic-import-agent

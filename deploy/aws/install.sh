@@ -5,7 +5,7 @@
 # Settings are environment variables; the README section "AWS template" lists them.
 set -euo pipefail
 
-AGENT_VERSION="1.0.0"
+AGENT_VERSION="1.0.1"
 IMAGE_REPOSITORY="ghcr.io/emma-community/emma-anthropic-import-agent"
 SIGNER_IDENTITY="https://github.com/emma-community/emma-anthropic-import-agent/.github/workflows/release.yml@refs/tags/v${AGENT_VERSION}"
 SIGNER_ISSUER="https://token.actions.githubusercontent.com"
