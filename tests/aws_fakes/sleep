@@ -1,0 +1,3 @@
+#!/usr/bin/env bash
+# Fake sleep for tests: returns at once.
+exit 0
