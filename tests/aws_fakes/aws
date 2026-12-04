@@ -44,7 +44,8 @@ case "$1 $2" in
   *) echo "x86_64" ;;
   esac
   ;;
-"ec2 describe-vpcs") echo "vpc-123" ;;
+# FAKE_DEFAULT_VPC: what the default-VPC lookup prints; "None" is a region without one.
+"ec2 describe-vpcs") echo "${FAKE_DEFAULT_VPC:-vpc-123}" ;;
 "ec2 describe-subnets") echo "vpc-456" ;;
 "ec2 create-security-group") echo "sg-123" ;;
 "ssm get-parameter") echo "ami-123" ;;
