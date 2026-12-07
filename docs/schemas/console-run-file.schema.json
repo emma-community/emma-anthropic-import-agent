@@ -5,7 +5,7 @@
   "type": "object",
   "required": ["contractVersion", "agentVersion", "organizationId", "fetchedAt", "period", "kind", "backfillComplete", "requests"],
   "properties": {
-    "contractVersion": {"type": "string", "pattern": "^1\\.\\d+$"},
+    "contractVersion": {"type": "string", "pattern": "^1\\.[1-9]\\d*$"},
     "agentVersion": {"type": "string", "pattern": "^\\d+\\.\\d+\\.\\d+$"},
     "organizationId": {"type": "string", "minLength": 1},
     "fetchedAt": {"type": "string", "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}Z$"},

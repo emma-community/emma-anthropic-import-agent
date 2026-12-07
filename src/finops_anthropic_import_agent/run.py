@@ -8,7 +8,7 @@ import zlib
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
-from typing import Any
+from typing import IO, Any
 
 from finops_anthropic_import_agent.anthropic import (
     BASE_URL,
@@ -31,7 +31,7 @@ from finops_anthropic_import_agent.masking import SecretValue, install_log_maski
 from finops_anthropic_import_agent.planner import Period, parse_file_name, plan_refetch, plan_run
 from finops_anthropic_import_agent.secrets import read_key
 from finops_anthropic_import_agent.storage import STATUS_PATH, Storage, StoredObject, partition_of
-from finops_anthropic_import_agent.usage import UsageTotals, check_parts
+from finops_anthropic_import_agent.usage import UsageMismatchError, UsageTotals, check_parts
 from finops_anthropic_import_agent.writers import (
     KEY_NOT_CHECKED,
     KEY_OK,
@@ -136,28 +136,50 @@ class _Run:
         return fetched, organization_id
 
     def write_period(self, client: AnthropicClient, period: Period, fetched_at: datetime) -> None:
-        """Fetch the period page by page into the file body, and upload it only when every request is complete."""
+        """Fetch the period page by page into the file body, and upload it only when every request is complete.
+
+        When the usage parts do not add up, the period is fetched once more before the run fails.
+        """
         me, organization_id = self.read_organization(client, period.start, period.end)
         path = console_path(period, fetched_at)
-        with tempfile.SpooledTemporaryFile(max_size=SPOOL_BYTES) as body:
-            envelope = EnvelopeWriter(body, period, organization_id, fetched_at)
-            grouped = UsageTotals()
-            for endpoint in ENDPOINTS:
-                params = me.params if endpoint == ME else request_params(endpoint, period.start, period.end)
-                envelope.start_request(endpoint, params)
-                if endpoint == ME:
-                    for page in me.pages:
-                        envelope.page(page)
-                elif endpoint == USAGE_REPORT:
-                    client.fetch(endpoint, period.start, period.end, on_page=_tee(envelope, grouped))
-                else:
-                    client.fetch(endpoint, period.start, period.end, on_page=envelope.page)
-                envelope.end_request()
-            self.write_usage_detail(client, period, envelope, grouped)
-            envelope.finish()
-            body.seek(0)
-            self.storage.put(path, body)
+        for last_attempt in (False, True):
+            with tempfile.SpooledTemporaryFile(max_size=SPOOL_BYTES) as body:
+                try:
+                    self.fetch_period(client, period, fetched_at, me, organization_id, body)
+                except UsageMismatchError as exc:
+                    if last_attempt:
+                        raise
+                    logger.warning("fetching the period again: %s", exc.message)
+                    continue
+                body.seek(0)
+                self.storage.put(path, body)
+                break
         self.result.written.append(path)
+
+    def fetch_period(
+        self,
+        client: AnthropicClient,
+        period: Period,
+        fetched_at: datetime,
+        me: Fetched,
+        organization_id: str,
+        body: IO[bytes],
+    ) -> None:
+        envelope = EnvelopeWriter(body, period, organization_id, fetched_at)
+        grouped = UsageTotals()
+        for endpoint in ENDPOINTS:
+            params = me.params if endpoint == ME else request_params(endpoint, period.start, period.end)
+            envelope.start_request(endpoint, params)
+            if endpoint == ME:
+                for page in me.pages:
+                    envelope.page(page)
+            elif endpoint == USAGE_REPORT:
+                client.fetch(endpoint, period.start, period.end, on_page=_tee(envelope, grouped))
+            else:
+                client.fetch(endpoint, period.start, period.end, on_page=envelope.page)
+            envelope.end_request()
+        self.write_usage_detail(client, period, envelope, grouped)
+        envelope.finish()
 
     def write_usage_detail(
         self, client: AnthropicClient, period: Period, envelope: EnvelopeWriter, grouped: UsageTotals

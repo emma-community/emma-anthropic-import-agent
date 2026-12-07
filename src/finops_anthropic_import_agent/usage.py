@@ -41,6 +41,13 @@ def _combination(row: dict[str, Any]) -> Combination:
     return tuple(values)
 
 
+class UsageMismatchError(RunError):
+    """The filtered usage requests do not add up to the grouped one; usage can change between the requests."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(ANTHROPIC_UNAVAILABLE, message)
+
+
 class UsageTotals:
     """Numbers summed per day and per combination of USAGE_SPLIT_GROUP_BY values."""
 
@@ -67,17 +74,13 @@ class UsageTotals:
 
 
 def check_parts(grouped: UsageTotals, parts: UsageTotals) -> None:
-    """Fails when the filtered requests do not add up to the grouped one, day by day and combination by combination.
-
-    Usage can still change between the requests, so a mismatch is reported as transient.
-    """
+    """Fails when the filtered requests do not add up to the grouped one, day by day and combination by combination."""
     for key in sorted(set(grouped.sums) | set(parts.sums)):
         expected = +grouped.sums.get(key, Counter())
         actual = +parts.sums.get(key, Counter())
         if expected != actual:
             day, combination = key
-            raise RunError(
-                ANTHROPIC_UNAVAILABLE,
+            raise UsageMismatchError(
                 f"GET {USAGE_REPORT} filtered to {'/'.join(combination)} does not add up to the grouped request"
                 f" for the bucket starting {day}",
             )

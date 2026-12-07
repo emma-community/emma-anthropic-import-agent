@@ -900,18 +900,38 @@ def test_usage_combination_with_a_null_value_fails_the_run(storage: Storage, clo
     assert status(storage)["lastError"]["code"] == "ANTHROPIC_REQUEST_FAILED"
 
 
-def test_usage_parts_that_do_not_add_up_fail_the_run(storage: Storage, clock: FakeClock) -> None:
+def test_usage_parts_that_do_not_add_up_are_fetched_once_more(storage: Storage, clock: FakeClock) -> None:
     answer = usage_response(USAGE_RECORDS)
     changed = usage_response([*USAGE_RECORDS, USAGE_RECORDS[0]])
 
     def late_usage(request: httpx.Request, index: int) -> httpx.Response:
         return answer(request, index) if index == 0 else changed(request, index)
 
-    result, _ = _split_run(storage, clock, late_usage)
+    result, fake = _split_run(storage, clock, late_usage)
+    assert result.error is None
+    [path] = keys(storage)
+    document = read_json(storage, path)
+    [grouped] = [item for item in document["requests"] if item["endpoint"] == USAGE_REPORT]
+    first_day = [bucket for bucket in grouped["pages"][0]["data"] if bucket["starting_at"].startswith("2026-11-20")]
+    assert [row["uncached_input_tokens"] for row in first_day[0]["results"]] == [100 + 40 + 100]
+    assert fake.paths().count(USAGE_REPORT) == 2 * (1 + 3)
+    assert fake.paths().count(ME) == 1
+
+
+def test_usage_parts_that_do_not_add_up_twice_fail_the_run(storage: Storage, clock: FakeClock) -> None:
+    answer = usage_response(USAGE_RECORDS)
+    changed = usage_response([*USAGE_RECORDS, USAGE_RECORDS[0]])
+
+    def filtered_usage_changes(request: httpx.Request, index: int) -> httpx.Response:
+        filtered = "service_tiers[]" in request.url.params
+        return changed(request, index) if filtered else answer(request, index)
+
+    result, fake = _split_run(storage, clock, filtered_usage_changes)
     assert result.error is not None
     assert result.error.code == "ANTHROPIC_UNAVAILABLE"
     assert "standard/0-200k/standard/global" in result.error.message
     assert "2026-11-20" in result.error.message
+    assert fake.paths().count(USAGE_REPORT) == 2 * (1 + 3)
     assert keys(storage) == []
 
 

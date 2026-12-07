@@ -62,7 +62,7 @@ STATUS = schemas.PUBLISHED_AGENT_STATUS
 
 def _console_file(**changes: Any) -> dict[str, Any]:
     document: dict[str, Any] = {
-        "contractVersion": "1.0",
+        "contractVersion": "1.1",
         "agentVersion": "1.0.0",
         "organizationId": "org-1",
         "fetchedAt": "2026-12-01T03:00:00Z",
@@ -173,6 +173,12 @@ def test_req_2162_05_reader_schema_rejects_major_2() -> None:
         Draft202012Validator(CONSOLE).validate(console)
     with pytest.raises(ValidationError):
         Draft202012Validator(STATUS).validate(status)
+
+
+def test_console_reader_schema_rejects_version_1_0() -> None:
+    with pytest.raises(ValidationError):
+        Draft202012Validator(CONSOLE).validate(_console_file(contractVersion="1.0"))
+    Draft202012Validator(STATUS).validate(_status_file(contractVersion="1.0"))
 
 
 def test_req_2162_04_run_file_negative_rows() -> None:

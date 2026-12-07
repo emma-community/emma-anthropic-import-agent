@@ -24,7 +24,7 @@ Version 1.1 defines no CSV file: the Anthropic Console layout has only the JSON 
 | JSON compression | Optional gzip; file name ends with `.json.gz` |
 | Storage | Any S3-compatible storage: ListObjectsV2, GetObject and PutObject signed with AWS Signature Version 4, at a public HTTPS endpoint, path-style or virtual-hosted-style addressing; every producer and emma send an additional checksum (`x-amz-checksum-*`) only when the call requires it |
 | Writes | One object per write (single PUT), so emma never reads a partial file |
-| Contract version | `contractVersion` `<major>.<minor>` in every JSON file; emma reads files of major version 1 and does not load other majors (`FILE_SKIPPED`); a minor version only adds fields: it does not rename or remove a field or change its type, and older readers ignore the added fields |
+| Contract version | `contractVersion` `<major>.<minor>` in every JSON file; emma reads console run files from version 1.1 and status files from version 1.0, of major version 1 only, and does not load other versions (`FILE_SKIPPED`); a minor version only adds fields: it does not rename or remove a field or change its type, and older readers ignore the added fields |
 | Unknown paths | Ignored |
 | Invalid files | Not loaded; the data source shows a warning with the file name |
 
@@ -143,7 +143,7 @@ The contract is backward compatible within a major version. A minor version only
 | Version | Change |
 | :-- | :-- |
 | 1.0 | First version |
-| 1.1 | Console run file: `usageDetail` added; the `usage_report/messages` entry in `requests` is grouped by `service_tier`, `context_window`, `speed` and `inference_geo` only |
+| 1.1 | Console run file: `usageDetail` added; the `usage_report/messages` entry in `requests` is grouped by `service_tier`, `context_window`, `speed` and `inference_geo` only. A 1.0 reader would take that entry for the whole usage, so emma does not load console run files of version 1.0 |
 
 ## JSON Schema files
 
@@ -152,4 +152,4 @@ The schemas of the two files are published as JSON Schema (draft 2020-12) in [`s
 1. [`console-run-file.schema.json`](schemas/console-run-file.schema.json): the console run file.
 2. [`agent-status.schema.json`](schemas/agent-status.schema.json): the agent status file.
 
-They are reader schemas for major version 1: `contractVersion` matches `^1\.\d+$` and added properties are accepted. A customer's own producer validates the files it writes against them before it uploads, for example with `check-jsonschema --schemafile docs/schemas/agent-status.schema.json status.json`. The agent's tests validate the files it writes against these same files.
+They are reader schemas for major version 1: `contractVersion` matches `^1\.[1-9]\d*$` in the console run file and `^1\.\d+$` in the status file, and added properties are accepted. A customer's own producer validates the files it writes against them before it uploads, for example with `check-jsonschema --schemafile docs/schemas/agent-status.schema.json status.json`. The agent's tests validate the files it writes against these same files.
