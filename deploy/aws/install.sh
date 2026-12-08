@@ -147,6 +147,15 @@ if [[ -n $SUBNET_ID ]]; then
   VPC_ID="$subnet_vpc_id"
 fi
 
+# Without SUBNET_ID the VM goes into the default VPC, which a region may not have; the CLI then prints "None".
+if [[ -z $VPC_ID ]]; then
+  VPC_ID="$(aws ec2 describe-vpcs --filters Name=isDefault,Values=true --query 'Vpcs[0].VpcId' --output text)"
+  if [[ ! $VPC_ID =~ ^vpc-[0-9a-f]+$ ]]; then
+    echo "${AWS_REGION} has no default VPC: set SUBNET_ID to a subnet with outbound internet access, or create the default VPC with 'aws ec2 create-default-vpc --region ${AWS_REGION}'" >&2
+    exit 1
+  fi
+fi
+
 umask 077
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
@@ -241,9 +250,8 @@ aws iam add-role-to-instance-profile --instance-profile-name "$role_name" --role
 aws iam wait instance-profile-exists --instance-profile-name "$role_name"
 
 echo "5. VM" >&2
-vpc_id="${VPC_ID:-$(aws ec2 describe-vpcs --filters Name=isDefault,Values=true --query 'Vpcs[0].VpcId' --output text)}"
 sg_id="$(aws ec2 create-security-group --group-name "${NAME_PREFIX}-vm" --description "emma agent VM, no inbound rule" \
-  --vpc-id "$vpc_id" --query GroupId --output text)"
+  --vpc-id "$VPC_ID" --query GroupId --output text)"
 ami_id="$(aws ssm get-parameter --name "$AMI_SSM_PARAMETER" --query Parameter.Value --output text)"
 
 # The agent settings go into the user data base64-encoded, so no value is read as shell source on the VM.

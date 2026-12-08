@@ -488,6 +488,7 @@ def test_req_2162_25_default_vm_network_and_x86_64_image(full_run: ScriptRun) ->
     [parameter] = full_run.find("ssm get-parameter")
     assert parameter.option("--name") == "/aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64"
     assert full_run.find("ec2 describe-subnets") == []
+    assert full_run.index("ec2 describe-vpcs") < full_run.index("s3api create-bucket")
     assert full_run.find("ec2 create-security-group")[0].option("--vpc-id") == "vpc-123"
     assert "--subnet-id" not in full_run.find("ec2 run-instances")[0].args
 
@@ -524,6 +525,15 @@ def _created_nothing(run: ScriptRun) -> None:
     assert [call.command for call in run.calls if call.args[1].startswith(("describe-", "get-"))] == [
         call.command for call in run.calls
     ]
+
+
+@pytest.mark.integration
+def test_req_2162_25_region_without_default_vpc_fails_before_anything_is_created(docker_daemon: None) -> None:
+    run = _run_script(f"{ADMIN_KEY}\n", {**BASE_ENV, "FAKE_DEFAULT_VPC": "None"})
+    assert run.result.exit_code != 0
+    assert "eu-central-1 has no default VPC: set SUBNET_ID" in run.result.stderr
+    assert [call.command for call in run.calls] == ["ec2 describe-instance-types", "ec2 describe-vpcs"]
+    _created_nothing(run)
 
 
 @pytest.mark.integration
