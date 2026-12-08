@@ -24,6 +24,7 @@ from finops_anthropic_import_agent.anthropic import (
     WORKSPACES,
     Fetched,
     request_params,
+    usage_detail_params,
 )
 from finops_anthropic_import_agent.config import AgentConfig
 from finops_anthropic_import_agent.errors import BucketError
@@ -44,6 +45,8 @@ from tests.helpers import (
     default_body,
     make_config,
     read_json,
+    usage_response,
+    usage_row,
 )
 
 STATUS_KEY = "status/agent.json"
@@ -91,7 +94,7 @@ def test_req_2032_05_envelope_exact(storage: Storage, clock: FakeClock) -> None:
     assert path == "console/raw/2026-11/2026-11-10_2026-11-23_20261124T020304Z.json"
     document = read_json(storage, path)
     assert document == {
-        "contractVersion": "1.0",
+        "contractVersion": "1.1",
         "agentVersion": __version__,
         "organizationId": "org-1",
         "fetchedAt": "2026-11-24T02:03:04Z",
@@ -122,17 +125,7 @@ def test_req_2032_05_envelope_exact(storage: Storage, clock: FakeClock) -> None:
                         "ending_at": "2026-11-24T00:00:00Z",
                         "bucket_width": "1d",
                         "limit": 31,
-                        "group_by[]": [
-                            "account_id",
-                            "api_key_id",
-                            "service_account_id",
-                            "workspace_id",
-                            "model",
-                            "service_tier",
-                            "context_window",
-                            "speed",
-                            "inference_geo",
-                        ],
+                        "group_by[]": ["service_tier", "context_window", "speed", "inference_geo"],
                     },
                 ),
                 (USERS, {"limit": 1000}),
@@ -141,6 +134,7 @@ def test_req_2032_05_envelope_exact(storage: Storage, clock: FakeClock) -> None:
                 (WORKSPACES, {"include_archived": "true", "limit": 1000}),
             ]
         ],
+        "usageDetail": [],
     }
     assert set(document) == {
         "contractVersion",
@@ -151,6 +145,7 @@ def test_req_2032_05_envelope_exact(storage: Storage, clock: FakeClock) -> None:
         "kind",
         "backfillComplete",
         "requests",
+        "usageDetail",
     }
     assert re.fullmatch(r"\d+\.\d+\.\d+", document["agentVersion"])
 
@@ -300,7 +295,7 @@ def test_req_2032_10_success_status(storage: Storage, clock: FakeClock) -> None:
     document = status(storage)
     newest = max(storage.list_console(), key=lambda item: item.last_modified)
     assert document == {
-        "contractVersion": "1.0",
+        "contractVersion": "1.1",
         "agentVersion": __version__,
         "organizationId": "org-1",
         "organizationName": "Acme",
@@ -454,7 +449,7 @@ def test_req_2032_16_time_formats(storage: Storage, clock: FakeClock) -> None:
         assert stamp.match(document["fetchedAt"])
         assert day.match(document["period"]["start"])
         assert day.match(document["period"]["end"])
-        assert document["contractVersion"] == "1.0"
+        assert document["contractVersion"] == "1.1"
         storage.get(path).decode("utf-8")
     document = status(storage)
     assert stamp.match(document["lastRunAt"])
@@ -778,3 +773,170 @@ def test_req_2162_05_no_file_written_lists_once(storage: Storage, clock: FakeClo
     prefixes = _list_prefixes(storage)
     go(make_config(), storage, FakeAnthropic({ME: lambda request, index: httpx.Response(401)}), clock)
     assert prefixes == ["console/raw/"]
+
+
+USAGE_RECORDS = [
+    usage_row(
+        "2026-11-20",
+        100,
+        api_key_id="key_a",
+        workspace_id="ws_1",
+        model="claude-opus-5-5",
+        service_tier="standard",
+        context_window="0-200k",
+        speed="standard",
+        inference_geo="global",
+    ),
+    usage_row(
+        "2026-11-20",
+        40,
+        account_id="user_1",
+        model="claude-opus-5-5",
+        service_tier="standard",
+        context_window="0-200k",
+        speed="standard",
+        inference_geo="global",
+    ),
+    usage_row(
+        "2026-11-21",
+        7,
+        api_key_id="key_a",
+        workspace_id="ws_1",
+        model="claude-opus-5-5",
+        service_tier="batch",
+        context_window="0-200k",
+        speed="standard",
+        inference_geo="global",
+    ),
+    usage_row(
+        "2026-11-21",
+        9,
+        api_key_id="key_b",
+        service_account_id="sa_1",
+        model="claude-haiku-4-5",
+        service_tier="standard",
+        context_window="0-200k",
+        speed="fast",
+        inference_geo="not_available",
+    ),
+    usage_row(
+        "2026-11-22",
+        5,
+        api_key_id="key_b",
+        service_account_id="sa_1",
+        model="claude-haiku-4-5",
+        service_tier="standard",
+        context_window="0-200k",
+        speed="fast",
+        inference_geo="not_available",
+    ),
+]
+
+
+def _split_run(storage: Storage, clock: FakeClock, override: Override) -> tuple[RunResult, FakeAnthropic]:
+    fake = FakeAnthropic({USAGE_REPORT: override})
+    return go(make_config(AGENT_BACKFILL_START_DATE="2026-11-10"), storage, fake, clock), fake
+
+
+def test_usage_split_into_one_request_per_combination(storage: Storage, clock: FakeClock) -> None:
+    result, fake = _split_run(storage, clock, usage_response(USAGE_RECORDS))
+    assert result.error is None
+    [path] = keys(storage)
+    document = read_json(storage, path)
+    jsonschema.validate(document, schemas.CONSOLE_FILE)
+    jsonschema.validate(document, schemas.PUBLISHED_CONSOLE_FILE)
+    usage = [item.params for item in fake.requests if item.path == USAGE_REPORT]
+    assert all(len(params["group_by[]"]) <= 5 for params in usage)
+    assert [params["group_by[]"] for params in usage] == [
+        ["service_tier", "context_window", "speed", "inference_geo"],
+        *[["account_id", "api_key_id", "service_account_id", "workspace_id", "model"]] * 3,
+    ]
+    combinations = [
+        ("batch", "0-200k", "standard", "global"),
+        ("standard", "0-200k", "fast", "not_available"),
+        ("standard", "0-200k", "standard", "global"),
+    ]
+    assert [item["params"] for item in document["usageDetail"]] == [
+        json.loads(json.dumps(usage_detail_params(combination, date(2026, 11, 10), date(2026, 11, 23))))
+        for combination in combinations
+    ]
+    assert all(item["endpoint"] == USAGE_REPORT for item in document["usageDetail"])
+    standard_global = document["usageDetail"][2]["pages"][0]["data"]
+    assert [bucket["starting_at"] for bucket in standard_global] == ["2026-11-20T00:00:00Z"]
+    rows = standard_global[0]["results"]
+    assert sorted((str(row["api_key_id"]), str(row["account_id"]), row["uncached_input_tokens"]) for row in rows) == [
+        ("None", "user_1", 40),
+        ("key_a", "None", 100),
+    ]
+    assert all(row["service_tier"] is None for row in rows)
+
+
+def test_usage_without_records_needs_no_filtered_request(storage: Storage, clock: FakeClock) -> None:
+    result, fake = _split_run(storage, clock, usage_response([]))
+    assert result.error is None
+    assert fake.paths().count(USAGE_REPORT) == 1
+    [path] = keys(storage)
+    assert read_json(storage, path)["usageDetail"] == []
+
+
+def test_usage_combination_with_a_null_value_fails_the_run(storage: Storage, clock: FakeClock) -> None:
+    records = [
+        usage_row(
+            "2026-11-20",
+            3,
+            api_key_id="key_a",
+            service_tier="standard",
+            context_window="0-200k",
+            speed="standard",
+            inference_geo=None,
+        )
+    ]
+    result, fake = _split_run(storage, clock, usage_response(records))
+    assert result.error is not None
+    assert result.error.code == "ANTHROPIC_REQUEST_FAILED"
+    assert "inference_geo" in result.error.message
+    assert fake.paths().count(USAGE_REPORT) == 1
+    assert keys(storage) == []
+    assert status(storage)["lastError"]["code"] == "ANTHROPIC_REQUEST_FAILED"
+
+
+def test_usage_parts_that_do_not_add_up_are_fetched_once_more(storage: Storage, clock: FakeClock) -> None:
+    answer = usage_response(USAGE_RECORDS)
+    changed = usage_response([*USAGE_RECORDS, USAGE_RECORDS[0]])
+
+    def late_usage(request: httpx.Request, index: int) -> httpx.Response:
+        return answer(request, index) if index == 0 else changed(request, index)
+
+    result, fake = _split_run(storage, clock, late_usage)
+    assert result.error is None
+    [path] = keys(storage)
+    document = read_json(storage, path)
+    [grouped] = [item for item in document["requests"] if item["endpoint"] == USAGE_REPORT]
+    first_day = [bucket for bucket in grouped["pages"][0]["data"] if bucket["starting_at"].startswith("2026-11-20")]
+    assert [row["uncached_input_tokens"] for row in first_day[0]["results"]] == [100 + 40 + 100]
+    assert fake.paths().count(USAGE_REPORT) == 2 * (1 + 3)
+    assert fake.paths().count(ME) == 1
+
+
+def test_usage_parts_that_do_not_add_up_twice_fail_the_run(storage: Storage, clock: FakeClock) -> None:
+    answer = usage_response(USAGE_RECORDS)
+    changed = usage_response([*USAGE_RECORDS, USAGE_RECORDS[0]])
+
+    def filtered_usage_changes(request: httpx.Request, index: int) -> httpx.Response:
+        filtered = "service_tiers[]" in request.url.params
+        return changed(request, index) if filtered else answer(request, index)
+
+    result, fake = _split_run(storage, clock, filtered_usage_changes)
+    assert result.error is not None
+    assert result.error.code == "ANTHROPIC_UNAVAILABLE"
+    assert "standard/0-200k/standard/global" in result.error.message
+    assert "2026-11-20" in result.error.message
+    assert fake.paths().count(USAGE_REPORT) == 2 * (1 + 3)
+    assert keys(storage) == []
+
+
+def test_usage_page_the_agent_cannot_read_fails_the_run(storage: Storage, clock: FakeClock) -> None:
+    result, _ = _split_run(storage, clock, lambda request, index: httpx.Response(200, json={"data": {}}))
+    assert result.error is not None
+    assert result.error.code == "ANTHROPIC_UNAVAILABLE"
+    assert keys(storage) == []

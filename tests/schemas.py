@@ -1,4 +1,4 @@
-"""JSON schemas of bucket-contract.md v1.0 (Console run file and Agent status file)."""
+"""JSON schemas of bucket-contract.md v1.1 (Console run file and Agent status file)."""
 
 import json
 import tomllib
@@ -48,9 +48,10 @@ CONSOLE_FILE: dict[str, Any] = {
         "kind",
         "backfillComplete",
         "requests",
+        "usageDetail",
     ],
     "properties": {
-        "contractVersion": {"const": "1.0"},
+        "contractVersion": {"const": "1.1"},
         "agentVersion": {"type": "string", "pattern": SEMVER},
         "organizationId": {"type": "string", "minLength": 1},
         "fetchedAt": {"type": "string", "pattern": TIMESTAMP},
@@ -77,6 +78,19 @@ CONSOLE_FILE: dict[str, Any] = {
                 },
             },
         },
+        "usageDetail": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["endpoint", "params", "pages"],
+                "properties": {
+                    "endpoint": {"const": "/v1/organizations/usage_report/messages"},
+                    "params": {"type": "object"},
+                    "pages": {"type": "array", "items": {"type": "object"}},
+                },
+            },
+        },
     },
 }
 
@@ -95,7 +109,7 @@ AGENT_STATUS: dict[str, Any] = {
         "lastError",
     ],
     "properties": {
-        "contractVersion": {"const": "1.0"},
+        "contractVersion": {"const": "1.1"},
         "agentVersion": {"type": "string", "pattern": SEMVER},
         "organizationId": {"type": ["string", "null"]},
         "organizationName": {"type": ["string", "null"]},
