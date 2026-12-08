@@ -363,7 +363,7 @@ def test_req_2162_13_user_data_verifies_before_start(user_data: str) -> None:
     assert verify < start
     expected = (
         "cosign verify --certificate-identity https://github.com/emma-community/emma-anthropic-import-agent/.github/"
-        "workflows/release.yml@refs/tags/v1.0.1 --certificate-oidc-issuer https://token.actions.githubusercontent.com "
+        "workflows/release.yml@refs/tags/v1.1.0 --certificate-oidc-issuer https://token.actions.githubusercontent.com "
         f"{IMAGE}"
     )
     assert calls[verify] == expected
@@ -384,7 +384,7 @@ def test_req_2162_12_user_data_bucket_key_file(user_data: str) -> None:
     run = next(c for c in calls if c.startswith("docker run"))
     assert "--env-file /etc/emma-agent/bucket.env" in run
     assert "--env-file /etc/emma-agent/agent.env" in run
-    assert run.endswith(f"emma-anthropic-import-agent:1.0.1@{DIGEST} serve")
+    assert run.endswith(f"emma-anthropic-import-agent:1.1.0@{DIGEST} serve")
     assert "AKIAAGENT" not in run
     assert AGENT_SECRET not in run
     assert AGENT_SECRET not in user_data
@@ -449,7 +449,7 @@ def test_req_2162_24_vm_container_hardened(user_data: str) -> None:
     assert options.count("--tmpfs") == 1
     for forbidden in ("--privileged", "--cap-add", "-v", "--volume", "--mount", "--user"):
         assert forbidden not in options, forbidden
-    assert run.endswith(f"emma-anthropic-import-agent:1.0.1@{DIGEST} serve")
+    assert run.endswith(f"emma-anthropic-import-agent:1.1.0@{DIGEST} serve")
 
 
 @pytest.mark.integration

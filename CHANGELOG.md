@@ -2,6 +2,13 @@
 
 Versions follow [Semantic Versioning](https://semver.org/). Every release has a section here; the release workflow fails without one.
 
+## 1.1.0 - 2026-12-08
+
+1. The usage request no longer fails. 1.0.0 and 1.0.1 asked `/v1/organizations/usage_report/messages` for nine `group_by[]` dimensions, and the Admin API accepts at most five, so every run failed and no console file was written. Usage is now requested in parts: one request grouped by service tier, context window, speed and inference geo, then one request filtered to each combination it returned and grouped by user, API key, service account, workspace and model. All nine dimensions are kept.
+2. The console file is written only when the parts add up to the grouped request for every day and combination. On a mismatch the period is fetched once more; a second mismatch fails the run with `ANTHROPIC_UNAVAILABLE`.
+3. Bucket contract v1.1: the console run file gets `usageDetail`, and its usage entry in `requests` holds the grouped request only. emma reads console run files from version 1.1; the status file is unchanged.
+4. AWS template (`deploy/aws/install.sh`): without `SUBNET_ID`, the script stops before it creates anything when the region has no default VPC.
+
 ## 1.0.1 - 2026-12-04
 
 1. AWS template (`deploy/aws/install.sh`): the VM launch is retried every 5 s, at most 12 times, while EC2 does not yet see the instance profile the script has just created. Before, the script could stop at step 5 with `Invalid IAM Instance Profile name` and leave the resources of steps 1 to 4 behind.
