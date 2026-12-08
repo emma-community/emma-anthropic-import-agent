@@ -6,7 +6,7 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parent.parent
 README = (REPO / "README.md").read_text(encoding="utf-8")
 CHART = REPO / "deploy" / "helm" / "emma-anthropic-import-agent"
-IDENTITY = "--certificate-identity https://github.com/emma-community/emma-anthropic-import-agent/.github/workflows/release.yml@refs/tags/v1.0.1"
+IDENTITY = "--certificate-identity https://github.com/emma-community/emma-anthropic-import-agent/.github/workflows/release.yml@refs/tags/v1.1.0"
 ISSUER = "--certificate-oidc-issuer https://token.actions.githubusercontent.com"
 
 
@@ -26,7 +26,7 @@ def test_req_2162_11_docker_run_pinned() -> None:
     assert "--restart unless-stopped" in install_block
     assert install_block.rstrip().endswith("serve")
     for command in _docker_run_commands():
-        assert re.search(r"emma-anthropic-import-agent:1\.0\.1@sha256:<digest>", command), command
+        assert re.search(r"emma-anthropic-import-agent:1\.1\.0@sha256:<digest>", command), command
     assert ":latest" not in README
     first_run = README.index("docker run -")
     verify_commands = [m.start() for m in re.finditer(r"cosign verify", README)]
