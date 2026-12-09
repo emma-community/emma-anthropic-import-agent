@@ -94,6 +94,32 @@ else
 fi
 ```
 
+### AWS Fargate template
+
+[`deploy/aws-fargate/install.sh`](deploy/aws-fargate/install.sh) installs the agent without a VM: EventBridge Scheduler starts an ECS Fargate task once a day, the task runs `run` and stops. It needs AWS CLI v2 and `cosign` (in AWS CloudShell the script downloads the pinned `cosign` and checks its SHA-256). Before it creates anything it checks the inputs, finds the subnets and runs `cosign verify` on the pinned digest; it stops when the signature does not verify. It then creates, in your account and the region you choose:
+
+1. The S3 bucket and the two IAM users with their access keys, as the [AWS template](#aws-template) does.
+2. Two secrets in AWS Secrets Manager: the Admin API key, and the agent access key as JSON (`AGENT_BUCKET_ACCESS_KEY_ID`, `AGENT_BUCKET_SECRET_ACCESS_KEY`) so that ECS injects each field into the task.
+3. A CloudWatch Logs log group `/ecs/<NAME_PREFIX>` (retention `LOG_RETENTION_DAYS`, default 30).
+4. Three IAM roles, each trusted by its service for this account only: `<NAME_PREFIX>-task-exec` (ECS reads the agent access key and writes the logs), `<NAME_PREFIX>-task` (the agent reads the Admin API key at every run; no S3 rights) and `<NAME_PREFIX>-scheduler` (starts this task family in this cluster and passes the two task roles, nothing else).
+5. An ECS cluster, a security group with no inbound rule, and a task definition: the image by digest, command `run`, read-only root filesystem, all capabilities dropped, a writable `/tmp` volume. Fargate does not offer `no-new-privileges`.
+6. A schedule that starts the task every day at `AGENT_RUN_TIME` (UTC; default a per-installation minute between 00:00 and 05:59), retried up to 3 times within an hour when the start fails.
+7. One run of the task right away, which starts the backfill; the script waits up to 30 minutes for it and prints the exit code. A first run that does not finish is continued by the daily runs.
+8. The values for the connect form in emma, printed at the end, as the [AWS template](#aws-template) prints them.
+
+From a clone of a version that has `deploy/aws-fargate/`:
+
+```
+AWS_REGION=eu-central-1 BUCKET_NAME=my-emma-agent-bucket AGENT_BACKFILL_START_DATE=2026-01-01 \
+  AGENT_IMAGE_DIGEST=sha256:<digest> deploy/aws-fargate/install.sh
+```
+
+The script asks for the Admin API key. Optional variables: `AGENT_BUCKET_PREFIX`, `BUCKET_ENDPOINT_URL`, `SKIP_BUCKET_SETUP` (as in the AWS template), `NAME_PREFIX` (default `emma-anthropic-agent`; 1-40 characters of letters, digits, `_` and `-`), `SUBNET_ID` and `VPC_ID` (default: the default subnets of the default VPC; the script stops before it creates anything when the region has none; the subnet needs outbound internet access through a public IP or a NAT gateway), `ASSIGN_PUBLIC_IP` (default `true`; set `false` behind a NAT gateway), `TASK_ARCHITECTURE` (`ARM64` or `X86_64`, default `ARM64`), `TASK_CPU` and `TASK_MEMORY` (default 1024 and 2048), `LOG_RETENTION_DAYS`, `AGENT_RUN_TIME` and `SKIP_FIRST_RUN` (default `false`).
+
+The script can be run again with the same `NAME_PREFIX`: it reuses the bucket, users, log group, roles, security group and schedule it finds, updates their policies and the task definition, and replaces both users' access keys, so emma's read-only key printed at the end is a new one each time. Logs: `aws logs tail /ecs/emma-anthropic-agent --region <region>`. To change the Admin API key, store it in the secret `<NAME_PREFIX>/admin-api-key`; the next run reads it. To upgrade, run the `install.sh` of the new version with its digest.
+
+[`deploy/aws-fargate/uninstall.sh`](deploy/aws-fargate/uninstall.sh) removes the schedule, cluster, task definitions, log group, security group, roles, secrets and users after you type the `NAME_PREFIX`. It keeps the bucket and its files unless `DELETE_BUCKET=true` and `BUCKET_NAME` are set. Revoke the Admin API key in the Claude Console if it was made only for the agent.
+
 ### Helm chart
 
 Verify the chart signature (see [Versions and signatures](#versions-and-signatures)) and install chart version 1.1.0 by the digest you verified (Helm checks a digest-only reference; with a tag in front of the digest it pulls the tag). Create a Secret with the Admin API key and a Secret with the agent bucket keys, both read from the terminal and passed on stdin, so no secret is on a command line, then install; the published chart already carries the image digest of its version. The commands are for bash:
