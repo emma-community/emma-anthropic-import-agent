@@ -1,0 +1,66 @@
+#!/usr/bin/env bash
+# Fake AWS CLI for the Fargate template tests: records every call, the content of every file:// argument, and
+# answers the queries the template makes. FAKE_EXISTING=true answers as if an earlier install created everything.
+log="${FAKE_AWS_LOG:-/dev/null}"
+for arg in "$@"; do
+  printf '%s\x1f' "$arg" >>"$log"
+done
+printf '\x1e' >>"$log"
+
+# A file:// argument is recorded with its option, mode and base64 content at the time of the call.
+prev=""
+for arg in "$@"; do
+  if [[ $arg == file://* ]]; then
+    path="${arg#file://}"
+    printf '%s\t%s\t%s\n' "$prev" "$(stat -c '%a' "$path")" "$(base64 -w0 "$path")" >>"${FAKE_FILE_LOG:-/dev/null}"
+  fi
+  prev="$arg"
+done
+
+user="" name="" query="" subnet_ids=""
+prev=""
+for arg in "$@"; do
+  [[ $prev == "--user-name" ]] && user="$arg"
+  [[ $prev == "--secret-id" || $prev == "--name" ]] && name="$arg"
+  [[ $prev == "--query" ]] && query="$arg"
+  [[ $prev == "--subnet-ids" ]] && subnet_ids="$arg"
+  prev="$arg"
+done
+existing="${FAKE_EXISTING:-false}"
+absent() { echo "An error occurred (NoSuchEntity) when calling the $1 operation: not found" >&2; exit 254; }
+
+case "$1 $2" in
+"sts get-caller-identity") echo "123456789012" ;;
+# FAKE_DEFAULT_VPC: what the default-VPC lookup prints; "None" is a region without one.
+"ec2 describe-vpcs") echo "${FAKE_DEFAULT_VPC:-vpc-123}" ;;
+"ec2 describe-subnets")
+  if [[ -n $subnet_ids ]]; then echo "vpc-456"; else printf 'subnet-aaa\tsubnet-bbb\n'; fi
+  ;;
+"s3api head-bucket") [[ $existing == "true" ]] || absent HeadBucket ;;
+"iam get-user") [[ $existing == "true" ]] || absent GetUser ;;
+"iam get-role") [[ $existing == "true" ]] || absent GetRole ;;
+"scheduler get-schedule") [[ $existing == "true" ]] || absent GetSchedule ;;
+"iam list-access-keys") [[ $existing == "true" ]] && echo "AKIAOLD-${user}" ;;
+"iam create-access-key")
+  if [[ $user == *-agent ]]; then
+    printf 'AKIAAGENT\tagent-secret-test-456\n'
+  else
+    printf 'AKIAEMMA\temma-secret-test-789\n'
+  fi
+  ;;
+"secretsmanager create-secret") [[ $existing == "true" ]] && { echo "ResourceExistsException" >&2; exit 254; } ;;
+"secretsmanager describe-secret") echo "arn:aws:secretsmanager:eu-central-1:123456789012:secret:${name}-AbCdEf" ;;
+"logs describe-log-groups") [[ $existing == "true" ]] && echo "/ecs/${FAKE_PREFIX:-emma-anthropic-agent}" ;;
+"ec2 describe-security-groups") if [[ $existing == "true" ]]; then echo "sg-old"; else echo "None"; fi ;;
+"ec2 create-security-group") echo "sg-123" ;;
+"ecs register-task-definition") echo "arn:aws:ecs:eu-central-1:123456789012:task-definition/${FAKE_PREFIX:-emma-anthropic-agent}:7" ;;
+"ecs run-task") echo "arn:aws:ecs:eu-central-1:123456789012:task/x/abc" ;;
+"ecs describe-tasks")
+  case "$query" in
+  *lastStatus*) echo "STOPPED" ;;
+  *) printf '%s\t%s\n' "${FAKE_EXIT_CODE:-0}" "Essential container in task exited" ;;
+  esac
+  ;;
+"ecs list-task-definitions") echo "arn:aws:ecs:eu-central-1:123456789012:task-definition/x:1" ;;
+esac
+exit 0

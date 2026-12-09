@@ -2,6 +2,10 @@
 
 Versions follow [Semantic Versioning](https://semver.org/). Every release has a section here; the release workflow fails without one.
 
+## Unreleased
+
+1. AWS Fargate template (`deploy/aws-fargate/install.sh`, `deploy/aws-fargate/uninstall.sh`): runs the agent as an ECS Fargate task that EventBridge Scheduler starts once a day, with no VM. The script checks the image signature once at install, can be run again with the same `NAME_PREFIX`, and the uninstall script removes everything it created except the bucket.
+
 ## 1.1.0 - 2026-12-08
 
 1. The usage request no longer fails. 1.0.0 and 1.0.1 asked `/v1/organizations/usage_report/messages` for nine `group_by[]` dimensions, and the Admin API accepts at most five, so every run failed and no console file was written. Usage is now requested in parts: one request grouped by service tier, context window, speed and inference geo, then one request filtered to each combination it returned and grouped by user, API key, service account, workspace and model. All nine dimensions are kept.
