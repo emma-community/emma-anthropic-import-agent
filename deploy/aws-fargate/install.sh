@@ -206,7 +206,9 @@ if [[ $SKIP_BUCKET_SETUP == "true" ]]; then
   echo >&2
 else
   echo "1. Bucket ${BUCKET_NAME}" >&2
-  if [[ $AWS_REGION == "us-east-1" ]]; then
+  if aws s3api head-bucket --bucket "$BUCKET_NAME" >/dev/null 2>&1; then
+    echo "   already exists, reused" >&2
+  elif [[ $AWS_REGION == "us-east-1" ]]; then
     aws s3api create-bucket --bucket "$BUCKET_NAME" >/dev/null
   else
     aws s3api create-bucket --bucket "$BUCKET_NAME" --create-bucket-configuration "LocationConstraint=${AWS_REGION}" >/dev/null
@@ -234,9 +236,21 @@ else
 {\"Effect\":\"Allow\",\"Action\":\"s3:ListBucket\",\"Resource\":${bucket},\"Condition\":{\"StringLike\":{\"s3:prefix\":[${console_keys},${status_keys}]}}},
 {\"Effect\":\"Allow\",\"Action\":\"s3:GetObject\",\"Resource\":[${raw_objects},${status_object}]}]}"
 
-  aws iam create-user --user-name "$agent_user" >/dev/null
+  # On a re-run the users are reused and their access keys replaced: a secret key cannot be read back.
+  ensure_user() {
+    local user="$1" old
+    if aws iam get-user --user-name "$user" >/dev/null 2>&1; then
+      echo "   user ${user} already exists; replacing its access keys" >&2
+      for old in $(aws iam list-access-keys --user-name "$user" --query 'AccessKeyMetadata[].AccessKeyId' --output text); do
+        aws iam delete-access-key --user-name "$user" --access-key-id "$old"
+      done
+    else
+      aws iam create-user --user-name "$user" >/dev/null
+    fi
+  }
+  ensure_user "$agent_user"
   aws iam put-user-policy --user-name "$agent_user" --policy-name bucket-access --policy-document "$agent_policy"
-  aws iam create-user --user-name "$emma_user" >/dev/null
+  ensure_user "$emma_user"
   aws iam put-user-policy --user-name "$emma_user" --policy-name bucket-read --policy-document "$emma_policy"
 
   keys="$(aws iam create-access-key --user-name "$agent_user" --query 'AccessKey.[AccessKeyId,SecretAccessKey]' --output text)"
@@ -267,7 +281,10 @@ rm -f "$work/admin-key" "$work/bucket-key"
 
 echo "4. Log group" >&2
 log_group="/ecs/${NAME_PREFIX}"
-aws logs create-log-group --log-group-name "$log_group"
+if [[ -z "$(aws logs describe-log-groups --log-group-name-prefix "$log_group" \
+  --query "logGroups[?logGroupName=='${log_group}'].logGroupName" --output text)" ]]; then
+  aws logs create-log-group --log-group-name "$log_group"
+fi
 aws logs put-retention-policy --log-group-name "$log_group" --retention-in-days "$LOG_RETENTION_DAYS"
 log_group_arn="arn:aws:logs:${AWS_REGION}:${account_id}:log-group:${log_group}"
 
@@ -276,22 +293,30 @@ exec_role="${NAME_PREFIX}-task-exec"
 task_role="${NAME_PREFIX}-task"
 scheduler_role="${NAME_PREFIX}-scheduler"
 cluster_arn="arn:aws:ecs:${AWS_REGION}:${account_id}:cluster/${NAME_PREFIX}"
+# Creates the role, or on a re-run resets the trust policy of the existing one.
+ensure_role() {
+  if aws iam get-role --role-name "$1" >/dev/null 2>&1; then
+    aws iam update-assume-role-policy --role-name "$1" --policy-document "$2"
+  else
+    aws iam create-role --role-name "$1" --assume-role-policy-document "$2" >/dev/null
+  fi
+}
 trust() { printf '{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"Service":"%s"},"Action":"sts:AssumeRole","Condition":{"StringEquals":{"aws:SourceAccount":"%s"}}}]}' "$1" "$account_id"; }
 
 # Execution role: ECS uses it to inject the bucket key and write logs. The image is public, so no registry rights.
-aws iam create-role --role-name "$exec_role" --assume-role-policy-document "$(trust ecs-tasks.amazonaws.com)" >/dev/null
+ensure_role "$exec_role" "$(trust ecs-tasks.amazonaws.com)"
 aws iam put-role-policy --role-name "$exec_role" --policy-name inject-bucket-key-and-log --policy-document \
   "{\"Version\":\"2012-10-17\",\"Statement\":[
 {\"Effect\":\"Allow\",\"Action\":\"secretsmanager:GetSecretValue\",\"Resource\":\"${bucket_secret_arn}\"},
 {\"Effect\":\"Allow\",\"Action\":[\"logs:CreateLogStream\",\"logs:PutLogEvents\"],\"Resource\":\"${log_group_arn}:*\"}]}"
 # Task role: the agent itself reads the Admin API key at every run, and nothing else. No S3 rights.
-aws iam create-role --role-name "$task_role" --assume-role-policy-document "$(trust ecs-tasks.amazonaws.com)" >/dev/null
+ensure_role "$task_role" "$(trust ecs-tasks.amazonaws.com)"
 aws iam put-role-policy --role-name "$task_role" --policy-name read-admin-key --policy-document \
   "{\"Version\":\"2012-10-17\",\"Statement\":[{\"Effect\":\"Allow\",\"Action\":\"secretsmanager:GetSecretValue\",\"Resource\":\"${admin_secret_arn}\"}]}"
 exec_role_arn="arn:aws:iam::${account_id}:role/${exec_role}"
 task_role_arn="arn:aws:iam::${account_id}:role/${task_role}"
 # Schedule role: may start this task family in this cluster and pass its two roles, nothing else.
-aws iam create-role --role-name "$scheduler_role" --assume-role-policy-document "$(trust scheduler.amazonaws.com)" >/dev/null
+ensure_role "$scheduler_role" "$(trust scheduler.amazonaws.com)"
 aws iam put-role-policy --role-name "$scheduler_role" --policy-name run-agent-task --policy-document \
   "{\"Version\":\"2012-10-17\",\"Statement\":[
 {\"Effect\":\"Allow\",\"Action\":\"ecs:RunTask\",\"Resource\":\"arn:aws:ecs:${AWS_REGION}:${account_id}:task-definition/${NAME_PREFIX}:*\",\"Condition\":{\"ArnEquals\":{\"ecs:cluster\":\"${cluster_arn}\"}}},
@@ -300,8 +325,12 @@ scheduler_role_arn="arn:aws:iam::${account_id}:role/${scheduler_role}"
 
 echo "6. ECS cluster, security group, task definition" >&2
 aws ecs create-cluster --cluster-name "$NAME_PREFIX" >/dev/null
-sg_id="$(aws ec2 create-security-group --group-name "${NAME_PREFIX}-task" --description "emma agent task, no inbound rule" \
-  --vpc-id "$VPC_ID" --query GroupId --output text)"
+sg_id="$(aws ec2 describe-security-groups --filters "Name=vpc-id,Values=${VPC_ID}" "Name=group-name,Values=${NAME_PREFIX}-task" \
+  --query 'SecurityGroups[0].GroupId' --output text)"
+if [[ -z $sg_id || $sg_id == "None" ]]; then
+  sg_id="$(aws ec2 create-security-group --group-name "${NAME_PREFIX}-task" --description "emma agent task, no inbound rule" \
+    --vpc-id "$VPC_ID" --query GroupId --output text)"
+fi
 
 env_entry() { printf '{"name":"%s","value":%s}' "$1" "$(json_string "$2")"; }
 cat >"$work/task-definition.json" <<EOF
@@ -344,7 +373,9 @@ cat >"$work/target.json" <<EOF
 "NetworkConfiguration":${network}},
 "RetryPolicy":{"MaximumRetryAttempts":3,"MaximumEventAgeInSeconds":3600}}
 EOF
-retry_while 'assume|role' aws scheduler create-schedule --name "$NAME_PREFIX" \
+schedule_verb="create-schedule"
+aws scheduler get-schedule --name "$NAME_PREFIX" >/dev/null 2>&1 && schedule_verb="update-schedule"
+retry_while 'assume|role' aws scheduler "$schedule_verb" --name "$NAME_PREFIX" \
   --schedule-expression "cron(${run_minute} ${run_hour} * * ? *)" --schedule-expression-timezone UTC \
   --flexible-time-window Mode=OFF --target "file://${work}/target.json" >/dev/null
 
