@@ -2,6 +2,11 @@
 
 Versions follow [Semantic Versioning](https://semver.org/). Every release has a section here; the release workflow fails without one.
 
+## 1.2.0 - 2026-12-23
+
+1. AWS template for Google Workspace (`deploy/aws/google-workspace.sh`): creates the S3 bucket, emma's read key and the emma browser extension's write key of an emma Google Workspace data source, and prints the values for the connect form in emma and for the extension connection. `SKIP_BUCKET_CREATION=true` creates the keys for an existing bucket.
+2. The agent, its configuration and the bucket contract (v1.1) are unchanged.
+
 ## 1.1.0 - 2026-12-08
 
 1. The usage request no longer fails. 1.0.0 and 1.0.1 asked `/v1/organizations/usage_report/messages` for nine `group_by[]` dimensions, and the Admin API accepts at most five, so every run failed and no console file was written. Usage is now requested in parts: one request grouped by service tier, context window, speed and inference geo, then one request filtered to each combination it returned and grouped by user, API key, service account, workspace and model. All nine dimensions are kept.
