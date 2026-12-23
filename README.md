@@ -228,7 +228,7 @@ AWS_REGION=eu-central-1 BUCKET_NAME=my-emma-gws-bucket BUCKET_PREFIX=emma/google
   deploy/aws/google-workspace.sh
 ```
 
-`BUCKET_PREFIX` is required: a slash at its start or end is dropped, and each data source that shares the bucket needs its own prefix. Optional variables: `BILLING_ACCOUNT_ID` (`XXXX-XXXX-XXXX-XXXX`, printed with the values), `NAME_PREFIX` (default `emma-google-workspace`; 1-48 letters, digits and `+=.@_-`), `SKIP_BUCKET_CREATION` (`true` or `false`, default `false`). Before it creates anything, the script checks the region, bucket name (S3 naming rules; with `SKIP_BUCKET_CREATION=true` only no spaces or line breaks), prefix, `NAME_PREFIX` and billing account ID. The script is not re-runnable: if a step fails, delete the users it created and run it again.
+`BUCKET_PREFIX` is required: a slash at its start or end is dropped, and each data source that shares the bucket needs its own prefix. Optional variables: `BILLING_ACCOUNT_ID` (`XXXX-XXXX-XXXX-XXXX`, printed with the values), `NAME_PREFIX` (default `emma-google-workspace`; 1-48 letters, digits and `+=.@_-`), `SKIP_BUCKET_CREATION` (`true` or `false`, default `false`). Before it creates anything, the script checks the region, bucket name (S3 naming rules; with `SKIP_BUCKET_CREATION=true` only no spaces or line breaks), prefix, `NAME_PREFIX` and billing account ID. The script stops at the first failed command and is not re-runnable: delete the IAM users it created, then run it again with `SKIP_BUCKET_CREATION=true` if it had already created the bucket. If the bucket encrypts with an AWS KMS key of your own (SSE-KMS), also allow the read key `kms:Decrypt` and the write key `kms:GenerateDataKey` on that key.
 
 ## License
 

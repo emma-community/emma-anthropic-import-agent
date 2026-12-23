@@ -27,6 +27,12 @@ for arg in "$@"; do
   prev="$arg"
 done
 
+# FAKE_FAIL_CALL: "<service> <command>" that fails, as an AWS API error would.
+if [[ -n ${FAKE_FAIL_CALL:-} && "$1 $2" == "$FAKE_FAIL_CALL" ]]; then
+  echo "An error occurred (AccessDenied) when calling ${FAKE_FAIL_CALL}" >&2
+  exit 254
+fi
+
 case "$1 $2" in
 "iam create-access-key")
   if [[ $user == *-agent ]]; then

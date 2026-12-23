@@ -99,7 +99,11 @@ iam_literal() {
 if [[ $SKIP_BUCKET_CREATION == "true" ]]; then
   # The keys are only useful for a bucket that exists in AWS_REGION; checked before anything is created.
   location="$(aws s3api get-bucket-location --bucket "$BUCKET_NAME" --query LocationConstraint --output text)"
-  if [[ $location == "None" || -z $location ]]; then location="us-east-1"; fi
+  # GetBucketLocation answers None for us-east-1 and EU for old eu-west-1 buckets.
+  case "$location" in
+  None | "") location="us-east-1" ;;
+  EU) location="eu-west-1" ;;
+  esac
   if [[ $location != "$AWS_REGION" ]]; then
     echo "bucket ${BUCKET_NAME} is in ${location}, not in AWS_REGION ${AWS_REGION}: set AWS_REGION=${location}" >&2
     exit 1

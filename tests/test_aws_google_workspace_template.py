@@ -1,13 +1,12 @@
 """DATA-2232: the Google Workspace AWS template, run against a fake `aws` CLI in a pinned bash container."""
 
 import re
-import shlex
 from typing import Any
 
 import pytest
 
 from tests.docker_tools import BASH_IMAGE, REPO, SHELLCHECK_IMAGE, ToolResult, run_tool
-from tests.test_aws_template import Call, ScriptRun, _fake_modes, _fakes, _parse_log
+from tests.test_aws_template import ScriptRun, _fake_modes, _fakes, _parse_log
 
 SCRIPT = REPO / "deploy" / "aws" / "google-workspace.sh"
 BASE_ENV = {"BUCKET_NAME": "emma-gw-bucket", "BUCKET_PREFIX": "/emma/gw/"}
@@ -219,12 +218,35 @@ def test_required_setting_missing_exits_before_any_call(docker_daemon: None, mis
     assert f"set {missing}" in run.result.stderr
 
 
-def test_calls_are_recorded(full_run: ScriptRun) -> None:
-    assert all(isinstance(call, Call) for call in full_run.calls)
-    assert shlex.join(full_run.find("iam create-access-key")[1].args).endswith(
-        "--user-name emma-google-workspace-extension-write --query 'AccessKey.[AccessKeyId,SecretAccessKey]' "
-        "--output text"
-    )
+def test_existing_old_eu_west_1_bucket_is_accepted(docker_daemon: None) -> None:
+    """GetBucketLocation answers EU for buckets created in eu-west-1 under the old name."""
+    run = _run({**BASE_ENV, "AWS_REGION": "eu-west-1", "SKIP_BUCKET_CREATION": "true", "FAKE_BUCKET_LOCATION": "EU"})
+    assert run.result.exit_code == 0, run.result.stderr
+    assert len(run.find("iam create-access-key")) == 2
+
+
+def test_a_failed_call_stops_the_script(docker_daemon: None) -> None:
+    run = _run({**BASE_ENV, "FAKE_FAIL_CALL": "iam put-user-policy"})
+    assert run.result.exit_code != 0
+    assert [call.command for call in run.calls][-1] == "iam put-user-policy"
+    assert run.find("iam create-access-key") == []
+    assert "Secret Access Key" not in run.result.stdout
+
+
+def test_missing_region_exits_before_any_call(docker_daemon: None) -> None:
+    run = _run({**BASE_ENV, "AWS_REGION": ""})
+    assert run.result.exit_code != 0
+    assert run.calls == []
+    assert "set AWS_REGION" in run.result.stderr
+
+
+def test_quote_and_backslash_in_the_prefix_keep_the_policies_valid_json(docker_daemon: None) -> None:
+    run = _run({**BASE_ENV, "BUCKET_PREFIX": 'a"b\\c'})
+    assert run.result.exit_code == 0, run.result.stderr
+    for suffix in ("-emma-read", "-extension-write"):
+        statements = _policy(run, suffix)["Statement"]
+        assert statements[0]["Condition"]["StringLike"]["s3:prefix"][0] == 'a"b\\c/invoices/*'
+        assert statements[1]["Resource"][0] == f'{BUCKET}/a"b\\c/invoices/*'
 
 
 def test_readme_runs_the_script_from_the_current_release_tag() -> None:
