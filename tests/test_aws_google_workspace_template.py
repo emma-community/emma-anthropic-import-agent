@@ -60,6 +60,7 @@ def test_shellcheck(docker_daemon: None) -> None:
 def test_full_run_creates_the_bucket_then_the_two_keys(full_run: ScriptRun) -> None:
     assert full_run.result.exit_code == 0, full_run.result.stderr
     assert [call.command for call in full_run.calls] == [
+        "sts get-caller-identity",
         "s3api head-bucket",
         "iam get-user",
         "iam get-user",
@@ -171,6 +172,7 @@ def test_existing_bucket_skips_only_the_bucket_commands(docker_daemon: None, reg
     run = _run({**BASE_ENV, "AWS_REGION": region, "SKIP_BUCKET_CREATION": "true", "FAKE_BUCKET_REGION": region})
     assert run.result.exit_code == 0, run.result.stderr
     assert [call.command for call in run.calls] == [
+        "sts get-caller-identity",
         "s3api head-bucket",
         "iam get-user",
         "iam get-user",
@@ -186,7 +188,7 @@ def test_existing_bucket_skips_only_the_bucket_commands(docker_daemon: None, reg
 def test_existing_bucket_in_another_region_stops_before_anything_is_created(docker_daemon: None) -> None:
     run = _run({**BASE_ENV, "SKIP_BUCKET_CREATION": "true", "FAKE_BUCKET_REGION": "us-west-2"})
     assert run.result.exit_code == 1
-    assert [call.command for call in run.calls] == ["s3api head-bucket"]
+    assert [call.command for call in run.calls] == ["sts get-caller-identity", "s3api head-bucket"]
     assert "set AWS_REGION=us-west-2" in run.result.stderr
 
 
@@ -194,7 +196,10 @@ def test_existing_bucket_in_another_region_stops_before_anything_is_created(dock
     ("override", "message"),
     [
         ({"FAKE_BUCKET_REGION": "eu-central-1"}, "already exists: to create the keys for it"),
-        ({"FAKE_BUCKET_FORBIDDEN": "1"}, "belongs to another AWS account or cannot be checked"),
+        (
+            {"SKIP_BUCKET_CREATION": "true", "FAKE_BUCKET_REGION": "us-east-1", "FAKE_BUCKET_OWNER": "999999999999"},
+            "belongs to another AWS account or cannot be checked",
+        ),
         ({"SKIP_BUCKET_CREATION": "true"}, "does not exist: unset SKIP_BUCKET_CREATION"),
     ],
 )
@@ -204,15 +209,44 @@ def test_bucket_check_stops_before_anything_is_created(
     """In us-east-1 CreateBucket answers 200 for a bucket the account owns, so an existing bucket is refused first."""
     run = _run({**BASE_ENV, "AWS_REGION": "us-east-1", **override})
     assert run.result.exit_code == 1
-    assert [call.command for call in run.calls] == ["s3api head-bucket"]
+    assert [call.command for call in run.calls] == ["sts get-caller-identity", "s3api head-bucket"]
     assert message in run.result.stderr
+
+
+def test_bucket_commands_expect_the_callers_account(full_run: ScriptRun) -> None:
+    for command in ("s3api head-bucket", "s3api put-public-access-block"):
+        assert full_run.find(command)[0].option("--expected-bucket-owner") == "123456789012", command
+
+
+@pytest.mark.parametrize(
+    ("region", "extra"),
+    [
+        ("eu-west-1", {"FAKE_BUCKET_REGION": "None", "FAKE_BUCKET_LOCATION": "EU"}),
+        ("us-east-1", {"FAKE_BUCKET_REGION": "None", "FAKE_BUCKET_LOCATION": "None"}),
+        ("eu-central-1", {"FAKE_BUCKET_REGION": "eu-central-1", "FAKE_CR": "\r"}),
+        ("eu-central-1", {"FAKE_BUCKET_REGION": "eu-central-1", "FAKE_STDERR_WARNING": "warning: deprecated"}),
+    ],
+)
+def test_existing_bucket_region_survives_old_cli_crlf_and_warnings(
+    docker_daemon: None, region: str, extra: dict[str, str]
+) -> None:
+    """CLI v2 before BucketRegion prints None, aws.exe under Git Bash adds a CR, and stderr stays out of the value."""
+    run = _run({**BASE_ENV, "AWS_REGION": region, "SKIP_BUCKET_CREATION": "true", **extra})
+    assert run.result.exit_code == 0, run.result.stderr
+    assert len(run.find("iam create-access-key")) == 2
+    assert bool(run.find("s3api get-bucket-location")) == (extra["FAKE_BUCKET_REGION"] == "None")
 
 
 def test_existing_iam_user_stops_before_anything_is_created(docker_daemon: None) -> None:
     """A second data source with the default NAME_PREFIX must not reach the bucket or the first source's users."""
     run = _run({**BASE_ENV, "FAKE_EXISTING_USERS": "emma-google-workspace-extension-write"})
     assert run.result.exit_code == 1
-    assert [call.command for call in run.calls] == ["s3api head-bucket", "iam get-user", "iam get-user"]
+    assert [call.command for call in run.calls] == [
+        "sts get-caller-identity",
+        "s3api head-bucket",
+        "iam get-user",
+        "iam get-user",
+    ]
     assert "IAM user emma-google-workspace-extension-write already exists" in run.result.stderr
     assert "set a NAME_PREFIX of its own" in run.result.stderr
 
@@ -239,6 +273,9 @@ def test_prefix_is_literal_in_the_policies(docker_daemon: None) -> None:
         ({"AWS_REGION": "cn-north-1"}, "is in the China, GovCloud or ISO partition"),
         ({"BUCKET_PREFIX": "счета"}, "BUCKET_PREFIX must contain only printable ASCII characters"),
         ({"BUCKET_PREFIX": "p" * 450}, "an IAM policy would have"),
+        ({"BUCKET_PREFIX": "emma/gw "}, "BUCKET_PREFIX must not start or end with a space"),
+        ({"BUCKET_PREFIX": " emma/gw"}, "BUCKET_PREFIX must not start or end with a space"),
+        ({"BUCKET_PREFIX": "emma/gw /"}, "BUCKET_PREFIX must not start or end with a space"),
     ],
 )
 def test_invalid_setting_exits_before_any_call(docker_daemon: None, override: dict[str, str], message: str) -> None:

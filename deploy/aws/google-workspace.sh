@@ -65,6 +65,11 @@ if [[ -z $prefix ]]; then
   echo "BUCKET_PREFIX must not be empty: emma needs a path prefix for each Google Workspace data source" >&2
   exit 1
 fi
+# emma and the extension keep spaces in the prefix, so one at either end is almost surely a typo.
+if [[ $prefix == [[:space:]]* || $prefix == *[[:space:]] ]]; then
+  echo "BUCKET_PREFIX must not start or end with a space, not '${BUCKET_PREFIX}'" >&2
+  exit 1
+fi
 endpoint_url="https://s3.${AWS_REGION}.amazonaws.com"
 
 export AWS_DEFAULT_REGION="$AWS_REGION"
@@ -133,22 +138,39 @@ for policy in "$read_policy" "$write_policy"; do
 done
 
 # Checked before anything is created: the bucket and the two IAM user names.
-if head="$(aws s3api head-bucket --bucket "$BUCKET_NAME" --query BucketRegion --output text 2>&1)"; then
+account="$(aws sts get-caller-identity --query Account --output text)"
+account="${account%$'\r'}"
+errors="$(mktemp)"
+trap 'rm -f "$errors"' EXIT
+# --expected-bucket-owner: a bucket of another account answers 403 even when it lets this account list it.
+if region="$(aws s3api head-bucket --bucket "$BUCKET_NAME" --expected-bucket-owner "$account" \
+  --query BucketRegion --output text 2>"$errors")"; then
   if [[ $SKIP_BUCKET_CREATION != "true" ]]; then
     echo "bucket ${BUCKET_NAME} already exists: to create the keys for it, set SKIP_BUCKET_CREATION=true" >&2
     exit 1
   fi
-  if [[ $head != "$AWS_REGION" ]]; then
-    echo "bucket ${BUCKET_NAME} is in ${head}, not in AWS_REGION ${AWS_REGION}: set AWS_REGION=${head}" >&2
+  region="${region%$'\r'}"
+  # AWS CLI v2 before BucketRegion was added prints None; GetBucketLocation answers None for us-east-1, EU for eu-west-1.
+  if [[ $region == "None" || -z $region ]]; then
+    region="$(aws s3api get-bucket-location --bucket "$BUCKET_NAME" --expected-bucket-owner "$account" \
+      --query LocationConstraint --output text)"
+    region="${region%$'\r'}"
+    case "$region" in
+    None | "") region="us-east-1" ;;
+    EU) region="eu-west-1" ;;
+    esac
+  fi
+  if [[ $region != "$AWS_REGION" ]]; then
+    echo "bucket ${BUCKET_NAME} is in ${region}, not in AWS_REGION ${AWS_REGION}: set AWS_REGION=${region}" >&2
     exit 1
   fi
-elif [[ $head == *"(404)"* && $SKIP_BUCKET_CREATION != "true" ]]; then
+elif [[ $(<"$errors") == *"(404)"* && $SKIP_BUCKET_CREATION != "true" ]]; then
   :
-elif [[ $head == *"(404)"* ]]; then
+elif [[ $(<"$errors") == *"(404)"* ]]; then
   echo "bucket ${BUCKET_NAME} does not exist: unset SKIP_BUCKET_CREATION to create it" >&2
   exit 1
 else
-  echo "bucket ${BUCKET_NAME} belongs to another AWS account or cannot be checked: ${head}" >&2
+  echo "bucket ${BUCKET_NAME} belongs to another AWS account or cannot be checked: $(<"$errors")" >&2
   exit 1
 fi
 for user in "$read_user" "$write_user"; do
@@ -168,7 +190,7 @@ if [[ $SKIP_BUCKET_CREATION != "true" ]]; then
   else
     aws s3api create-bucket --bucket "$BUCKET_NAME" --create-bucket-configuration "LocationConstraint=${AWS_REGION}" >/dev/null
   fi
-  aws s3api put-public-access-block --bucket "$BUCKET_NAME" \
+  aws s3api put-public-access-block --bucket "$BUCKET_NAME" --expected-bucket-owner "$account" \
     --public-access-block-configuration "BlockPublicAcls=true,IgnorePublicAcls=true,BlockPublicPolicy=true,RestrictPublicBuckets=true"
 fi
 

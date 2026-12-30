@@ -56,17 +56,29 @@ case "$1 $2" in
 "ec2 describe-vpcs") echo "${FAKE_DEFAULT_VPC:-vpc-123}" ;;
 "ec2 describe-subnets") echo "vpc-456" ;;
 "ec2 create-security-group") echo "sg-123" ;;
-# FAKE_BUCKET_REGION: the region of an existing bucket; unset, the bucket does not exist. FAKE_BUCKET_FORBIDDEN: another account's.
+"sts get-caller-identity") printf '%s%s\n' "${FAKE_ACCOUNT:-123456789012}" "${FAKE_CR:-}" ;;
+# FAKE_BUCKET_REGION: what head-bucket prints for an existing bucket ("None" before CLI 2.14); unset, the bucket
+# does not exist. FAKE_BUCKET_OWNER: the owning account, refused when --expected-bucket-owner names another.
 "s3api head-bucket")
-  if [[ -n ${FAKE_BUCKET_FORBIDDEN:-} ]]; then
+  owner=""
+  prev=""
+  for arg in "$@"; do
+    [[ $prev == "--expected-bucket-owner" ]] && owner="$arg"
+    prev="$arg"
+  done
+  [[ -n ${FAKE_STDERR_WARNING:-} ]] && echo "$FAKE_STDERR_WARNING" >&2
+  # Without --expected-bucket-owner, a bucket of another account that lets the caller list it answers 200.
+  if [[ -n ${FAKE_BUCKET_REGION:-} && -n ${FAKE_BUCKET_OWNER:-} && -n $owner && $owner != "$FAKE_BUCKET_OWNER" ]]; then
     echo "An error occurred (403) when calling the HeadBucket operation: Forbidden" >&2
     exit 254
   elif [[ -z ${FAKE_BUCKET_REGION:-} ]]; then
     echo "An error occurred (404) when calling the HeadBucket operation: Not Found" >&2
     exit 254
   fi
-  echo "$FAKE_BUCKET_REGION"
+  printf '%s%s\n' "$FAKE_BUCKET_REGION" "${FAKE_CR:-}"
   ;;
+# FAKE_BUCKET_LOCATION: the LocationConstraint of an existing bucket; "None" is us-east-1.
+"s3api get-bucket-location") printf '%s%s\n' "${FAKE_BUCKET_LOCATION:-eu-central-1}" "${FAKE_CR:-}" ;;
 # FAKE_EXISTING_USERS: space-separated IAM user names that already exist.
 "iam get-user")
   if [[ " ${FAKE_EXISTING_USERS:-} " != *" ${user} "* ]]; then
