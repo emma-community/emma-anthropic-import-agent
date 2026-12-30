@@ -56,8 +56,28 @@ case "$1 $2" in
 "ec2 describe-vpcs") echo "${FAKE_DEFAULT_VPC:-vpc-123}" ;;
 "ec2 describe-subnets") echo "vpc-456" ;;
 "ec2 create-security-group") echo "sg-123" ;;
-# FAKE_BUCKET_LOCATION: the LocationConstraint of an existing bucket; "None" is us-east-1.
-"s3api get-bucket-location") echo "${FAKE_BUCKET_LOCATION:-eu-central-1}" ;;
+# FAKE_BUCKET_REGION: the region of an existing bucket; unset, the bucket does not exist. FAKE_BUCKET_FORBIDDEN: another account's.
+"s3api head-bucket")
+  if [[ -n ${FAKE_BUCKET_FORBIDDEN:-} ]]; then
+    echo "An error occurred (403) when calling the HeadBucket operation: Forbidden" >&2
+    exit 254
+  elif [[ -z ${FAKE_BUCKET_REGION:-} ]]; then
+    echo "An error occurred (404) when calling the HeadBucket operation: Not Found" >&2
+    exit 254
+  fi
+  echo "$FAKE_BUCKET_REGION"
+  ;;
+# FAKE_EXISTING_USERS: space-separated IAM user names that already exist.
+"iam get-user")
+  if [[ " ${FAKE_EXISTING_USERS:-} " != *" ${user} "* ]]; then
+    echo "An error occurred (NoSuchEntity) when calling the GetUser operation: The user with name ${user} cannot be found." >&2
+    exit 254
+  fi
+  echo "{\"User\": {\"UserName\": \"${user}\"}}"
+  ;;
+# FAKE_CLI_OUTPUT: answer as the real CLI does, with JSON on stdout, for scripts that must not print it.
+"s3api create-bucket") [[ -n ${FAKE_CLI_OUTPUT:-} ]] && echo '{"Location": "/bucket"}' ;;
+"iam create-user") [[ -n ${FAKE_CLI_OUTPUT:-} ]] && echo "{\"User\": {\"UserName\": \"${user}\"}}" ;;
 "ssm get-parameter") echo "ami-123" ;;
 "ec2 run-instances")
   # FAKE_RUN_INSTANCES_ERRORS: one error line per failing call, in order; the calls after them succeed.

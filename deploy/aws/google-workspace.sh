@@ -20,6 +20,11 @@ check() {
   fi
 }
 check AWS_REGION "$AWS_REGION" '^[a-z]{2}(-[a-z]+)+-[0-9]+$' "an AWS region such as eu-central-1"
+# The ARNs and the endpoint below are those of the commercial partition only.
+if [[ $AWS_REGION =~ ^(cn|us-gov|[a-z]{2}-iso[a-z]*)- ]]; then
+  echo "AWS_REGION ${AWS_REGION} is in the China, GovCloud or ISO partition, which this template does not support" >&2
+  exit 1
+fi
 check SKIP_BUCKET_CREATION "$SKIP_BUCKET_CREATION" '^(true|false)$' "true or false"
 if [[ $SKIP_BUCKET_CREATION == "true" ]]; then
   # An existing bucket may predate the current S3 naming rules.
@@ -44,6 +49,11 @@ if [[ -n $BILLING_ACCOUNT_ID ]]; then
 fi
 if [[ $BUCKET_PREFIX == *$'\n'* || $BUCKET_PREFIX == *$'\r'* ]]; then
   echo "BUCKET_PREFIX must be one line: it may not contain a line break" >&2
+  exit 1
+fi
+# IAM policies accept no character above U+00FF; printable ASCII keeps the check simple.
+if [[ -n $(printf '%s' "$BUCKET_PREFIX" | LC_ALL=C tr -d '\040-\176') ]]; then
+  echo "BUCKET_PREFIX must contain only printable ASCII characters, not '${BUCKET_PREFIX}'" >&2
   exit 1
 fi
 
@@ -96,30 +106,6 @@ iam_literal() {
   printf '%s' "$out"
 }
 
-if [[ $SKIP_BUCKET_CREATION == "true" ]]; then
-  # The keys are only useful for a bucket that exists in AWS_REGION; checked before anything is created.
-  location="$(aws s3api get-bucket-location --bucket "$BUCKET_NAME" --query LocationConstraint --output text)"
-  # GetBucketLocation answers None for us-east-1 and EU for old eu-west-1 buckets.
-  case "$location" in
-  None | "") location="us-east-1" ;;
-  EU) location="eu-west-1" ;;
-  esac
-  if [[ $location != "$AWS_REGION" ]]; then
-    echo "bucket ${BUCKET_NAME} is in ${location}, not in AWS_REGION ${AWS_REGION}: set AWS_REGION=${location}" >&2
-    exit 1
-  fi
-else
-  echo "1. Bucket ${BUCKET_NAME}" >&2
-  if [[ $AWS_REGION == "us-east-1" ]]; then
-    aws s3api create-bucket --bucket "$BUCKET_NAME"
-  else
-    aws s3api create-bucket --bucket "$BUCKET_NAME" --create-bucket-configuration "LocationConstraint=${AWS_REGION}"
-  fi
-  aws s3api put-public-access-block --bucket "$BUCKET_NAME" \
-    --public-access-block-configuration "BlockPublicAcls=true,IgnorePublicAcls=true,BlockPublicPolicy=true,RestrictPublicBuckets=true"
-fi
-
-echo "2. emma's read key and the browser extension's write key" >&2
 read_user="${NAME_PREFIX}-emma-read"
 write_user="${NAME_PREFIX}-extension-write"
 bucket_arn="arn:aws:s3:::${BUCKET_NAME}"
@@ -137,9 +123,59 @@ write_policy="{\"Version\":\"2012-10-17\",\"Statement\":[
 {\"Effect\":\"Allow\",\"Action\":\"s3:ListBucket\",\"Resource\":${bucket},\"Condition\":{\"StringLike\":{\"s3:prefix\":[${invoice_keys}]}}},
 {\"Effect\":\"Allow\",\"Action\":\"s3:PutObject\",\"Resource\":[${invoice_objects},${status_object}]}]}"
 
-aws iam create-user --user-name "$read_user"
+# IAM limits an inline user policy to 2048 characters, whitespace not counted.
+for policy in "$read_policy" "$write_policy"; do
+  compact="${policy//[[:space:]]/}"
+  if ((${#compact} > 2048)); then
+    echo "BUCKET_PREFIX or BUCKET_NAME is too long: an IAM policy would have ${#compact} of at most 2048 characters" >&2
+    exit 1
+  fi
+done
+
+# Checked before anything is created: the bucket and the two IAM user names.
+if head="$(aws s3api head-bucket --bucket "$BUCKET_NAME" --query BucketRegion --output text 2>&1)"; then
+  if [[ $SKIP_BUCKET_CREATION != "true" ]]; then
+    echo "bucket ${BUCKET_NAME} already exists: to create the keys for it, set SKIP_BUCKET_CREATION=true" >&2
+    exit 1
+  fi
+  if [[ $head != "$AWS_REGION" ]]; then
+    echo "bucket ${BUCKET_NAME} is in ${head}, not in AWS_REGION ${AWS_REGION}: set AWS_REGION=${head}" >&2
+    exit 1
+  fi
+elif [[ $head == *"(404)"* && $SKIP_BUCKET_CREATION != "true" ]]; then
+  :
+elif [[ $head == *"(404)"* ]]; then
+  echo "bucket ${BUCKET_NAME} does not exist: unset SKIP_BUCKET_CREATION to create it" >&2
+  exit 1
+else
+  echo "bucket ${BUCKET_NAME} belongs to another AWS account or cannot be checked: ${head}" >&2
+  exit 1
+fi
+for user in "$read_user" "$write_user"; do
+  if found="$(aws iam get-user --user-name "$user" 2>&1)"; then
+    echo "IAM user ${user} already exists, for example for another data source: set a NAME_PREFIX of its own" >&2
+    exit 1
+  elif [[ $found != *NoSuchEntity* ]]; then
+    echo "IAM user ${user} cannot be checked: ${found}" >&2
+    exit 1
+  fi
+done
+
+if [[ $SKIP_BUCKET_CREATION != "true" ]]; then
+  echo "1. Bucket ${BUCKET_NAME}" >&2
+  if [[ $AWS_REGION == "us-east-1" ]]; then
+    aws s3api create-bucket --bucket "$BUCKET_NAME" >/dev/null
+  else
+    aws s3api create-bucket --bucket "$BUCKET_NAME" --create-bucket-configuration "LocationConstraint=${AWS_REGION}" >/dev/null
+  fi
+  aws s3api put-public-access-block --bucket "$BUCKET_NAME" \
+    --public-access-block-configuration "BlockPublicAcls=true,IgnorePublicAcls=true,BlockPublicPolicy=true,RestrictPublicBuckets=true"
+fi
+
+echo "2. emma's read key and the browser extension's write key" >&2
+aws iam create-user --user-name "$read_user" >/dev/null
 aws iam put-user-policy --user-name "$read_user" --policy-name google-workspace-read --policy-document "$read_policy"
-aws iam create-user --user-name "$write_user"
+aws iam create-user --user-name "$write_user" >/dev/null
 aws iam put-user-policy --user-name "$write_user" --policy-name google-workspace-write --policy-document "$write_policy"
 
 keys="$(aws iam create-access-key --user-name "$read_user" --query 'AccessKey.[AccessKeyId,SecretAccessKey]' --output text)"

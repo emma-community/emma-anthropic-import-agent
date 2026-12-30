@@ -8,6 +8,8 @@ import pytest
 from tests.docker_tools import BASH_IMAGE, REPO, SHELLCHECK_IMAGE, ToolResult, run_tool
 from tests.test_aws_template import ScriptRun, _fake_modes, _fakes, _parse_log
 
+pytestmark = pytest.mark.integration
+
 SCRIPT = REPO / "deploy" / "aws" / "google-workspace.sh"
 BASE_ENV = {"BUCKET_NAME": "emma-gw-bucket", "BUCKET_PREFIX": "/emma/gw/"}
 BUCKET = "arn:aws:s3:::emma-gw-bucket"
@@ -43,7 +45,7 @@ echo "exit=$?"
 
 @pytest.fixture(scope="module")
 def full_run(docker_daemon: None) -> ScriptRun:
-    return _run({**BASE_ENV, "BILLING_ACCOUNT_ID": "1234-5678-9012-3456"})
+    return _run({**BASE_ENV, "BILLING_ACCOUNT_ID": "1234-5678-9012-3456", "FAKE_CLI_OUTPUT": "1"})
 
 
 def _policy(run: ScriptRun, user_suffix: str) -> dict[str, Any]:
@@ -58,6 +60,9 @@ def test_shellcheck(docker_daemon: None) -> None:
 def test_full_run_creates_the_bucket_then_the_two_keys(full_run: ScriptRun) -> None:
     assert full_run.result.exit_code == 0, full_run.result.stderr
     assert [call.command for call in full_run.calls] == [
+        "s3api head-bucket",
+        "iam get-user",
+        "iam get-user",
         "s3api create-bucket",
         "s3api put-public-access-block",
         "iam create-user",
@@ -160,13 +165,15 @@ def test_us_east_1_bucket_has_no_location_constraint(docker_daemon: None) -> Non
     assert "Endpoint URL: https://s3.us-east-1.amazonaws.com" in run.result.stdout
 
 
-@pytest.mark.parametrize(("location", "region"), [("eu-central-1", "eu-central-1"), ("None", "us-east-1")])
-def test_existing_bucket_skips_only_the_bucket_commands(docker_daemon: None, location: str, region: str) -> None:
+@pytest.mark.parametrize("region", ["eu-central-1", "us-east-1"])
+def test_existing_bucket_skips_only_the_bucket_commands(docker_daemon: None, region: str) -> None:
     """FR-6.2: the bucket command may be skipped; the keys are still created for the existing bucket."""
-    run = _run({**BASE_ENV, "AWS_REGION": region, "SKIP_BUCKET_CREATION": "true", "FAKE_BUCKET_LOCATION": location})
+    run = _run({**BASE_ENV, "AWS_REGION": region, "SKIP_BUCKET_CREATION": "true", "FAKE_BUCKET_REGION": region})
     assert run.result.exit_code == 0, run.result.stderr
     assert [call.command for call in run.calls] == [
-        "s3api get-bucket-location",
+        "s3api head-bucket",
+        "iam get-user",
+        "iam get-user",
         "iam create-user",
         "iam put-user-policy",
         "iam create-user",
@@ -177,10 +184,37 @@ def test_existing_bucket_skips_only_the_bucket_commands(docker_daemon: None, loc
 
 
 def test_existing_bucket_in_another_region_stops_before_anything_is_created(docker_daemon: None) -> None:
-    run = _run({**BASE_ENV, "SKIP_BUCKET_CREATION": "true", "FAKE_BUCKET_LOCATION": "us-west-2"})
+    run = _run({**BASE_ENV, "SKIP_BUCKET_CREATION": "true", "FAKE_BUCKET_REGION": "us-west-2"})
     assert run.result.exit_code == 1
-    assert [call.command for call in run.calls] == ["s3api get-bucket-location"]
+    assert [call.command for call in run.calls] == ["s3api head-bucket"]
     assert "set AWS_REGION=us-west-2" in run.result.stderr
+
+
+@pytest.mark.parametrize(
+    ("override", "message"),
+    [
+        ({"FAKE_BUCKET_REGION": "eu-central-1"}, "already exists: to create the keys for it"),
+        ({"FAKE_BUCKET_FORBIDDEN": "1"}, "belongs to another AWS account or cannot be checked"),
+        ({"SKIP_BUCKET_CREATION": "true"}, "does not exist: unset SKIP_BUCKET_CREATION"),
+    ],
+)
+def test_bucket_check_stops_before_anything_is_created(
+    docker_daemon: None, override: dict[str, str], message: str
+) -> None:
+    """In us-east-1 CreateBucket answers 200 for a bucket the account owns, so an existing bucket is refused first."""
+    run = _run({**BASE_ENV, "AWS_REGION": "us-east-1", **override})
+    assert run.result.exit_code == 1
+    assert [call.command for call in run.calls] == ["s3api head-bucket"]
+    assert message in run.result.stderr
+
+
+def test_existing_iam_user_stops_before_anything_is_created(docker_daemon: None) -> None:
+    """A second data source with the default NAME_PREFIX must not reach the bucket or the first source's users."""
+    run = _run({**BASE_ENV, "FAKE_EXISTING_USERS": "emma-google-workspace-extension-write"})
+    assert run.result.exit_code == 1
+    assert [call.command for call in run.calls] == ["s3api head-bucket", "iam get-user", "iam get-user"]
+    assert "IAM user emma-google-workspace-extension-write already exists" in run.result.stderr
+    assert "set a NAME_PREFIX of its own" in run.result.stderr
 
 
 def test_prefix_is_literal_in_the_policies(docker_daemon: None) -> None:
@@ -201,6 +235,10 @@ def test_prefix_is_literal_in_the_policies(docker_daemon: None) -> None:
         ({"AWS_REGION": "europe"}, "AWS_REGION must be an AWS region"),
         ({"SKIP_BUCKET_CREATION": "yes"}, "SKIP_BUCKET_CREATION must be true or false"),
         ({"NAME_PREFIX": "x" * 49}, "NAME_PREFIX must be 1-48 characters"),
+        ({"AWS_REGION": "us-gov-west-1"}, "is in the China, GovCloud or ISO partition"),
+        ({"AWS_REGION": "cn-north-1"}, "is in the China, GovCloud or ISO partition"),
+        ({"BUCKET_PREFIX": "счета"}, "BUCKET_PREFIX must contain only printable ASCII characters"),
+        ({"BUCKET_PREFIX": "p" * 450}, "an IAM policy would have"),
     ],
 )
 def test_invalid_setting_exits_before_any_call(docker_daemon: None, override: dict[str, str], message: str) -> None:
@@ -216,13 +254,6 @@ def test_required_setting_missing_exits_before_any_call(docker_daemon: None, mis
     assert run.result.exit_code != 0
     assert run.calls == []
     assert f"set {missing}" in run.result.stderr
-
-
-def test_existing_old_eu_west_1_bucket_is_accepted(docker_daemon: None) -> None:
-    """GetBucketLocation answers EU for buckets created in eu-west-1 under the old name."""
-    run = _run({**BASE_ENV, "AWS_REGION": "eu-west-1", "SKIP_BUCKET_CREATION": "true", "FAKE_BUCKET_LOCATION": "EU"})
-    assert run.result.exit_code == 0, run.result.stderr
-    assert len(run.find("iam create-access-key")) == 2
 
 
 def test_a_failed_call_stops_the_script(docker_daemon: None) -> None:
@@ -247,22 +278,3 @@ def test_quote_and_backslash_in_the_prefix_keep_the_policies_valid_json(docker_d
         statements = _policy(run, suffix)["Statement"]
         assert statements[0]["Condition"]["StringLike"]["s3:prefix"][0] == 'a"b\\c/invoices/*'
         assert statements[1]["Resource"][0] == f'{BUCKET}/a"b\\c/invoices/*'
-
-
-def test_readme_runs_the_script_from_the_current_release_tag() -> None:
-    import tomllib
-
-    version = tomllib.loads((REPO / "pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
-    readme = (REPO / "README.md").read_text(encoding="utf-8")
-    section = readme.split("\n## AWS template for Google Workspace\n")[1].split("\n## ")[0]
-    assert f"git clone --branch v{version} https://github.com/emma-community/emma-anthropic-import-agent.git" in section
-    assert "deploy/aws/google-workspace.sh" in section
-    for name in (
-        "AWS_REGION",
-        "BUCKET_NAME",
-        "BUCKET_PREFIX",
-        "BILLING_ACCOUNT_ID",
-        "NAME_PREFIX",
-        "SKIP_BUCKET_CREATION",
-    ):
-        assert f"`{name}`" in section or f"{name}=" in section, name

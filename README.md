@@ -228,7 +228,22 @@ AWS_REGION=eu-central-1 BUCKET_NAME=my-emma-gws-bucket BUCKET_PREFIX=emma/google
   deploy/aws/google-workspace.sh
 ```
 
-`BUCKET_PREFIX` is required: a slash at its start or end is dropped, and each data source that shares the bucket needs its own prefix. Optional variables: `BILLING_ACCOUNT_ID` (`XXXX-XXXX-XXXX-XXXX`, printed with the values), `NAME_PREFIX` (default `emma-google-workspace`; 1-48 letters, digits and `+=.@_-`), `SKIP_BUCKET_CREATION` (`true` or `false`, default `false`). Before it creates anything, the script checks the region, bucket name (S3 naming rules; with `SKIP_BUCKET_CREATION=true` only no spaces or line breaks), prefix, `NAME_PREFIX` and billing account ID. The script stops at the first failed command and is not re-runnable: delete the IAM users it created, then run it again with `SKIP_BUCKET_CREATION=true` if it had already created the bucket. If the bucket encrypts with an AWS KMS key of your own (SSE-KMS), also allow the read key `kms:Decrypt` and the write key `kms:GenerateDataKey` on that key.
+`BUCKET_PREFIX` is required: a slash at its start or end is dropped, each data source that shares the bucket needs its own prefix, and it may contain only printable ASCII characters (IAM policies accept no other). Optional variables: `BILLING_ACCOUNT_ID` (`XXXX-XXXX-XXXX-XXXX`, printed with the values), `NAME_PREFIX` (default `emma-google-workspace`; 1-48 letters, digits and `+=.@_-`; the IAM users are `<NAME_PREFIX>-emma-read` and `<NAME_PREFIX>-extension-write`, so each data source in one account needs a `NAME_PREFIX` of its own), `SKIP_BUCKET_CREATION` (`true` or `false`, default `false`). The template supports the commercial AWS partition only, not the China, GovCloud or ISO regions. If the bucket encrypts with an AWS KMS key of your own (SSE-KMS), also allow the read key `kms:Decrypt` and the write key `kms:GenerateDataKey` on that key.
+
+Before it creates anything, the script checks the settings (region, bucket name by the S3 naming rules or, with `SKIP_BUCKET_CREATION=true`, only no spaces or line breaks, prefix, `NAME_PREFIX`, billing account ID and the size of the two IAM policies), then the bucket and the two user names in your account. It stops if the bucket already exists (set `SKIP_BUCKET_CREATION=true` to create the keys for it) or belongs to another account, if with `SKIP_BUCKET_CREATION=true` the bucket does not exist or is in another region, and if either IAM user already exists.
+
+The script stops at the first failed command and is not re-runnable. To run it again after a failure, delete the IAM users this run created (the check above guarantees they are new), then run it with `SKIP_BUCKET_CREATION=true` if it had already created the bucket. An IAM user is deleted only after its keys and inline policy; leave out the commands for a user or key that was not created:
+
+```
+aws iam list-access-keys --user-name <NAME_PREFIX>-emma-read --query 'AccessKeyMetadata[].AccessKeyId' --output text
+aws iam delete-access-key --user-name <NAME_PREFIX>-emma-read --access-key-id <key id>
+aws iam delete-user-policy --user-name <NAME_PREFIX>-emma-read --policy-name google-workspace-read
+aws iam delete-user --user-name <NAME_PREFIX>-emma-read
+aws iam list-access-keys --user-name <NAME_PREFIX>-extension-write --query 'AccessKeyMetadata[].AccessKeyId' --output text
+aws iam delete-access-key --user-name <NAME_PREFIX>-extension-write --access-key-id <key id>
+aws iam delete-user-policy --user-name <NAME_PREFIX>-extension-write --policy-name google-workspace-write
+aws iam delete-user --user-name <NAME_PREFIX>-extension-write
+```
 
 ## License
 
