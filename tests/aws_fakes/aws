@@ -27,10 +27,18 @@ for arg in "$@"; do
   prev="$arg"
 done
 
+# FAKE_FAIL_CALL: "<service> <command>" that fails, as an AWS API error would.
+if [[ -n ${FAKE_FAIL_CALL:-} && "$1 $2" == "$FAKE_FAIL_CALL" ]]; then
+  echo "An error occurred (AccessDenied) when calling ${FAKE_FAIL_CALL}" >&2
+  exit 254
+fi
+
 case "$1 $2" in
 "iam create-access-key")
   if [[ $user == *-agent ]]; then
     printf 'AKIAAGENT\tagent-secret-test-456\n'
+  elif [[ $user == *-extension-write ]]; then
+    printf 'AKIAWRITE\twrite-secret-test-012\n'
   else
     printf 'AKIAEMMA\temma-secret-test-789\n'
   fi
@@ -48,6 +56,40 @@ case "$1 $2" in
 "ec2 describe-vpcs") echo "${FAKE_DEFAULT_VPC:-vpc-123}" ;;
 "ec2 describe-subnets") echo "vpc-456" ;;
 "ec2 create-security-group") echo "sg-123" ;;
+"sts get-caller-identity") printf '%s%s\n' "${FAKE_ACCOUNT:-123456789012}" "${FAKE_CR:-}" ;;
+# FAKE_BUCKET_REGION: what head-bucket prints for an existing bucket ("None" before CLI 2.14); unset, the bucket
+# does not exist. FAKE_BUCKET_OWNER: the owning account, refused when --expected-bucket-owner names another.
+"s3api head-bucket")
+  owner=""
+  prev=""
+  for arg in "$@"; do
+    [[ $prev == "--expected-bucket-owner" ]] && owner="$arg"
+    prev="$arg"
+  done
+  [[ -n ${FAKE_STDERR_WARNING:-} ]] && echo "$FAKE_STDERR_WARNING" >&2
+  # Without --expected-bucket-owner, a bucket of another account that lets the caller list it answers 200.
+  if [[ -n ${FAKE_BUCKET_REGION:-} && -n ${FAKE_BUCKET_OWNER:-} && -n $owner && $owner != "$FAKE_BUCKET_OWNER" ]]; then
+    echo "An error occurred (403) when calling the HeadBucket operation: Forbidden" >&2
+    exit 254
+  elif [[ -z ${FAKE_BUCKET_REGION:-} ]]; then
+    echo "An error occurred (404) when calling the HeadBucket operation: Not Found" >&2
+    exit 254
+  fi
+  printf '%s%s\n' "$FAKE_BUCKET_REGION" "${FAKE_CR:-}"
+  ;;
+# FAKE_BUCKET_LOCATION: the LocationConstraint of an existing bucket; "None" is us-east-1.
+"s3api get-bucket-location") printf '%s%s\n' "${FAKE_BUCKET_LOCATION:-eu-central-1}" "${FAKE_CR:-}" ;;
+# FAKE_EXISTING_USERS: space-separated IAM user names that already exist.
+"iam get-user")
+  if [[ " ${FAKE_EXISTING_USERS:-} " != *" ${user} "* ]]; then
+    echo "An error occurred (NoSuchEntity) when calling the GetUser operation: The user with name ${user} cannot be found." >&2
+    exit 254
+  fi
+  echo "{\"User\": {\"UserName\": \"${user}\"}}"
+  ;;
+# FAKE_CLI_OUTPUT: answer as the real CLI does, with JSON on stdout, for scripts that must not print it.
+"s3api create-bucket") [[ -n ${FAKE_CLI_OUTPUT:-} ]] && echo '{"Location": "/bucket"}' ;;
+"iam create-user") [[ -n ${FAKE_CLI_OUTPUT:-} ]] && echo "{\"User\": {\"UserName\": \"${user}\"}}" ;;
 "ssm get-parameter") echo "ami-123" ;;
 "ec2 run-instances")
   # FAKE_RUN_INSTANCES_ERRORS: one error line per failing call, in order; the calls after them succeed.

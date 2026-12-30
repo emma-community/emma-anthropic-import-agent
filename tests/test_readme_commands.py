@@ -6,7 +6,7 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parent.parent
 README = (REPO / "README.md").read_text(encoding="utf-8")
 CHART = REPO / "deploy" / "helm" / "emma-anthropic-import-agent"
-IDENTITY = "--certificate-identity https://github.com/emma-community/emma-anthropic-import-agent/.github/workflows/release.yml@refs/tags/v1.1.0"
+IDENTITY = "--certificate-identity https://github.com/emma-community/emma-anthropic-import-agent/.github/workflows/release.yml@refs/tags/v1.2.0"
 ISSUER = "--certificate-oidc-issuer https://token.actions.githubusercontent.com"
 
 
@@ -26,7 +26,7 @@ def test_req_2162_11_docker_run_pinned() -> None:
     assert "--restart unless-stopped" in install_block
     assert install_block.rstrip().endswith("serve")
     for command in _docker_run_commands():
-        assert re.search(r"emma-anthropic-import-agent:1\.1\.0@sha256:<digest>", command), command
+        assert re.search(r"emma-anthropic-import-agent:1\.2\.0@sha256:<digest>", command), command
     assert ":latest" not in README
     first_run = README.index("docker run -")
     verify_commands = [m.start() for m in re.finditer(r"cosign verify", README)]
@@ -238,3 +238,31 @@ def test_req_2162_25_readme_vpc_needs_subnet_and_input_checks() -> None:
     assert "a line break is rejected, because Docker's `--env-file` holds one line per variable" in aws
     assert "with `SKIP_BUCKET_SETUP=true` only no spaces or line breaks" in aws
     assert "ttlSecondsAfterFinished" not in README
+
+
+def test_data_2232_google_workspace_template_section() -> None:
+    import tomllib
+
+    version = tomllib.loads((REPO / "pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
+    section = README.split("\n## AWS template for Google Workspace\n")[1].split("\n## ")[0]
+    assert f"git clone --branch v{version} https://github.com/emma-community/emma-anthropic-import-agent.git" in section
+    assert "deploy/aws/google-workspace.sh" in section
+    for name in (
+        "AWS_REGION",
+        "BUCKET_NAME",
+        "BUCKET_PREFIX",
+        "BILLING_ACCOUNT_ID",
+        "NAME_PREFIX",
+        "SKIP_BUCKET_CREATION",
+    ):
+        assert f"`{name}`" in section or f"{name}=" in section, name
+    assert "needs a `NAME_PREFIX` of its own" in section
+    for user, policy in (("emma-read", "google-workspace-read"), ("extension-write", "google-workspace-write")):
+        commands = [line for line in section.splitlines() if f"--user-name <NAME_PREFIX>-{user}" in line]
+        assert [line.split()[2] for line in commands] == [
+            "list-access-keys",
+            "delete-access-key",
+            "delete-user-policy",
+            "delete-user",
+        ], user
+        assert f"--policy-name {policy}" in commands[2]
